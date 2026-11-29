@@ -328,7 +328,9 @@ impl<S: Storage> MetadataCaches<S> {
             self.file.flush().await?;
             self.file.sync().await?;
         }
-        self.rb.flush().await
+        self.rb.flush().await?;
+        self.file.flush().await?;
+        self.file.sync().await
     }
 
     /// Invalidate the refblock cache.

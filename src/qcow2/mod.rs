@@ -7,6 +7,8 @@ mod cache;
 mod cancel_tests;
 mod compressed;
 mod cow;
+#[cfg(test)]
+mod durability_tests;
 mod io_func;
 mod mappings;
 mod metadata;
@@ -782,6 +784,17 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         // Free what is pending before writing back the refblocks
         self.process_clusters_to_free().await;
         self.caches.flush_all().await?;
+        {
+            let l1 = self.l1_table.read().await;
+            if l1.is_modified() {
+                self.metadata.flush().await?;
+                self.metadata.sync().await?;
+                l1.write(self.metadata.as_ref()).await?;
+            }
+        }
+        self.header
+            .write_if_modified(self.metadata.as_ref())
+            .await?;
         self.metadata.flush().await?;
         if let Some(storage) = self.storage.as_ref() {
             storage.flush().await?;
@@ -923,14 +936,9 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         // Now that preallocation is complete, it’s safe to actually set the new size (otherwise
         // someone might see a backing image’s data peek through briefly in case it is longer than
         // `old_size`)
-        self.header.set_size(new_size);
         self.header
-            .write_size(self.metadata.as_ref())
+            .write_size(self.metadata.as_ref(), new_size)
             .await
-            .inspect_err(|_| {
-                // Reset to old size
-                self.header.set_size(old_size)
-            })
     }
 
     async fn resize_shrink(&mut self, new_size: u64) -> io::Result<()> {
@@ -958,16 +966,9 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         }
 
         // Shrink after discarding (so we can discard)
-        self.header.set_size(new_size);
-
-        // Do this last because we may not be able to undo it
         self.header
-            .write_size(self.metadata.as_ref())
+            .write_size(self.metadata.as_ref(), new_size)
             .await
-            .inspect_err(|_| {
-                // Reset to old size
-                self.header.set_size(old_size);
-            })
     }
 }
 

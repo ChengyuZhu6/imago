@@ -650,3 +650,51 @@ async fn test_parallel_write_with_several_allocations() {
     image.read(&mut buf[..], 4 * 512).await.unwrap();
     assert!(buf == [0x55u8; 2 * 512], "Data not read back correctly");
 }
+
+#[tokio::test]
+async fn interrupted_header_publication_can_be_retried() -> io::Result<()> {
+    for cancelled in [false, true] {
+        for grow_l1 in [false, true] {
+            let state = Arc::new(MemStorageState::default());
+            let qcow2 = crate::test::mem_storage::create_image(&state, 65536).await;
+            let image = FormatAccess::new(qcow2);
+            image.write(&[0x5a; 512][..], 0).await?;
+            image.flush().await?;
+            let new_size = if grow_l1 { 4 * 1024 * 1024 } else { 131072 };
+            if cancelled {
+                *state.hold_range.lock() = Some(0..512);
+                state.hold_writes.store(true, Ordering::Relaxed);
+                let mut resize = Box::pin(image.resize_grow(new_size, PreallocateMode::None));
+                assert!(crate::test::mem_storage::poll_once(resize.as_mut()).is_pending());
+                assert_eq!(state.held.lock().len(), 1);
+                drop(resize);
+                state.hold_writes.store(false, Ordering::Relaxed);
+            } else {
+                *state.fail_write_offset.lock() = Some(0);
+                assert!(image
+                    .resize_grow(new_size, PreallocateMode::None)
+                    .await
+                    .is_err());
+            }
+            // Repair the retained header before retrying growth, without reopening or poisoning.
+            image.flush().await?;
+            image.resize_grow(new_size, PreallocateMode::None).await?;
+            image.write(&[0x6b; 512][..], new_size - 512).await?;
+            image.flush().await?;
+            image.sync().await?;
+            assert!(state.held.lock().is_empty());
+            let reopened = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                .open(DenyImplicitOpenGate::default())
+                .await?;
+            reopened.validate_active_metadata().await?;
+            let reopened = FormatAccess::new(reopened);
+            assert_eq!(reopened.size(), new_size);
+            let mut data = [0; 512];
+            reopened.read(&mut data[..], 0).await?;
+            assert_eq!(data, [0x5a; 512]);
+            reopened.read(&mut data[..], new_size - 512).await?;
+            assert_eq!(data, [0x6b; 512]);
+        }
+    }
+    Ok(())
+}

@@ -334,6 +334,16 @@ impl<S: Storage> Allocator<S> {
             return;
         }
 
+        if !metadata_clusters.is_empty() {
+            let persist = match self.file.flush().await {
+                Ok(()) => self.file.sync().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = persist {
+                warn!("Leaking clusters; cannot persist metadata pointers: {err}");
+                return;
+            }
+        }
         for entry in metadata_clusters {
             self.free_clusters(entry.first_cluster, entry.count).await;
         }
@@ -489,6 +499,13 @@ impl<S: Storage> Allocator<S> {
     ///
     /// If there is no refblock for the given reftable index, return `Ok(None)`.
     async fn get_rb(&mut self, rt_index: usize) -> io::Result<Option<Arc<RefBlock>>> {
+        self.header.write_if_modified(self.file.as_ref()).await?;
+        if self.reftable.is_modified() {
+            // Do not allocate through an entry whose earlier publication was interrupted.
+            self.reftable.write(self.file.as_ref()).await?;
+            self.file.flush().await?;
+            self.file.sync().await?;
+        }
         let rt_entry = self.reftable.get(rt_index);
         if let Some(rb_offset) = rt_entry.refblock_offset() {
             let cb = self.header.cluster_bits();
@@ -549,12 +566,11 @@ impl<S: Storage> Allocator<S> {
             None
         };
         new_rb.write(self.file.as_ref()).await?;
+        self.caches.flush_rb().await?;
 
         self.reftable
             .enter_refblock(rt_index, &new_rb, new_rb_allocation)?;
-        self.reftable
-            .write_entry(self.file.as_ref(), rt_index)
-            .await?;
+        self.reftable.write(self.file.as_ref()).await?;
 
         let new_rb = Arc::new(new_rb);
         self.caches.rb_insert(Arc::clone(&new_rb)).await?;
@@ -677,13 +693,16 @@ impl<S: Storage> Allocator<S> {
         self.caches.flush_rb().await?;
         new_rt.write(self.file.as_ref()).await?;
 
+        self.file.flush().await?;
+        self.file.sync().await?;
+        let _header_lock = self.header.publication_lock.lock().await;
         self.header.set_reftable(&new_rt)?;
+        let mut old_reftable = mem::replace(&mut self.reftable, new_rt);
         self.header
             .write_reftable_pointer(self.file.as_ref())
             .await?;
 
         // Must set new reftable before freeing the old reftable’s clusters
-        let mut old_reftable = mem::replace(&mut self.reftable, new_rt);
         if let Some(old_rt_cluster) = old_reftable.get_cluster() {
             let old_rt_size = old_reftable.cluster_count();
             old_reftable.unset_cluster();
@@ -876,5 +895,54 @@ mod tests {
             Some(HostCluster((rt_index_b * rb_entries + 3) as u64)),
             "reftable should be placed after refblock B"
         );
+    }
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn interrupted_refcount_publication_can_be_retried() -> io::Result<()> {
+        use crate::test::mem_storage::{create_image, poll_once, MemStorage, MemStorageState};
+        use std::sync::atomic::Ordering;
+        for cancelled in [false, true] {
+            for grow_table in [false, true] {
+                let state = Arc::new(MemStorageState::default());
+                let qcow2 = create_image(&state, 65536).await;
+                {
+                    let mut allocator = qcow2.allocator().await?;
+                    let index = if grow_table {
+                        allocator.reftable.entries()
+                    } else {
+                        1
+                    };
+                    let target = if grow_table {
+                        0
+                    } else {
+                        allocator.reftable.get_offset().unwrap().0
+                    };
+                    if cancelled {
+                        *state.hold_range.lock() = Some(target..target + 1);
+                        state.hold_writes.store(true, Ordering::Relaxed);
+                        let mut allocation = Box::pin(allocator.ensure_rb(index));
+                        assert!(poll_once(allocation.as_mut()).is_pending());
+                        assert_eq!(state.held.lock().len(), 1);
+                        drop(allocation);
+                        state.hold_writes.store(false, Ordering::Relaxed);
+                    } else {
+                        *state.fail_write_offset.lock() = Some(target);
+                        assert!(allocator.ensure_rb(index).await.is_err());
+                    }
+                    allocator.ensure_rb(index).await?;
+                }
+                qcow2.flush().await?;
+                qcow2.sync().await?;
+                assert!(state.held.lock().is_empty());
+                qcow2.validate_active_metadata().await?;
+                let reopened =
+                    Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                        .write(true)
+                        .open(crate::DenyImplicitOpenGate::default())
+                        .await?;
+                reopened.validate_active_metadata().await?;
+            }
+        }
+        Ok(())
     }
 }
