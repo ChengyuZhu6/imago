@@ -1021,7 +1021,7 @@ impl HeaderExtension {
                 }
                 HeaderExtensionType::FeatureNameTable => {
                     let mut feats = HashMap::new();
-                    for feat in data.chunks(48) {
+                    for feat in data.as_chunks::<48>().0 {
                         let feat_type: FeatureType = match feat[0].try_into() {
                             Ok(ft) => ft,
                             Err(_) => continue, // skip unrecognized entries
@@ -3169,6 +3169,24 @@ mod tests {
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
         assert_eq!(*state.data.lock(), before);
         Ok(())
+    }
+
+    #[test]
+    fn ignore_partial_feature_name_entry() {
+        for tail in 1..48 {
+            let mut data = vec![0; 48 + tail];
+            data[0] = FeatureType::Incompatible as u8;
+            data[1] = 63;
+            data[2..6].copy_from_slice(b"test");
+            let Some(HeaderExtension::FeatureNameTable(names)) =
+                HeaderExtension::deserialize(HeaderExtensionType::FeatureNameTable as u32, data)
+                    .unwrap()
+            else {
+                panic!("expected names");
+            };
+            assert_eq!(names.get(&(FeatureType::Incompatible, 63)).unwrap(), "test");
+            assert_eq!(names.len(), 1);
+        }
     }
 
 }
