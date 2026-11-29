@@ -126,3 +126,40 @@ async fn metadata_dependencies_survive_reordered_host_writeback() -> io::Result<
     check_power_cuts(baseline, events);
     Ok(())
 }
+
+/// A partial new-cluster write must persist the implicit zeroes it preserves.
+#[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+async fn internal_cow_persists_preserved_bytes_only() -> io::Result<()> {
+    for partial in [false, true] {
+        let state = Arc::new(MemStorageState::default());
+        let image = FormatAccess::new(create_image(&state, 1024).await);
+        image.write(&[0x11; 512][..], 0).await?;
+        image.flush().await?;
+        image.sync().await?;
+        *state.events.lock() = Some(Vec::new());
+        let bytes = vec![0x5a; if partial { 1 } else { 512 }];
+        image
+            .write(bytes.as_slice(), if partial { 544 } else { 512 })
+            .await?;
+        let syncs = state
+            .events
+            .lock()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, StorageEvent::Sync))
+            .count();
+        assert_eq!(syncs, usize::from(partial));
+        image.flush().await?;
+        let mut actual = [0; 512];
+        image.read(&mut actual[..], 512).await?;
+        if partial {
+            assert_eq!(actual[32], 0x5a);
+            actual[32] = 0;
+            assert_eq!(actual, [0; 512]);
+        } else {
+            assert_eq!(actual, [0x5a; 512]);
+        }
+    }
+    Ok(())
+}

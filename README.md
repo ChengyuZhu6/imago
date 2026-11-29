@@ -114,3 +114,7 @@ additional I/O. Completed discard errors are advisory and are not retried.
 Cancelled discards can leak space because clusters stay owned while discarded
 I/O may still complete. Shared clusters are never physically discarded. QCOW2
 v2 zero-discard keeps its existing unsupported behavior.
+
+Payload synchronization is limited to COW that preserves existing or implicit
+cluster bytes before publishing a replacement mapping. Full-cluster overwrites
+and writes to already allocated clusters do not add a payload barrier.
