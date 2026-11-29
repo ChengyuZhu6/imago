@@ -1119,4 +1119,103 @@ mod tests {
         }
         Ok(())
     }
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn test_validate_active_metadata() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let access = FormatAccess::new(create_image(&state, 32768, 16).await);
+        access.write(&[0x5a; 1024][..], 0).await?;
+        access.flush().await?;
+        drop(access);
+
+        let clean = state.data.lock().clone();
+        let load_u64 = |at| u64::from_be_bytes(clean[at..at + 8].try_into().unwrap());
+        let l1 = load_u64(40) as usize;
+        let l2 = (load_u64(l1) & !(1 << 63)) as usize;
+        let data = (load_u64(l2) & !(1 << 63)) as usize;
+        let rt = load_u64(48) as usize;
+        let rb = load_u64(rt) as usize;
+        let data_refcount = rb + data / 512 * 2;
+        let l2_refcount = rb + l2 / 512 * 2;
+
+        for (at, bytes) in [
+            (36, 0u32.to_be_bytes().to_vec()),
+            (36, (L1Table::MAX_ENTRIES as u32 + 1).to_be_bytes().to_vec()),
+            (40, (rt as u64).to_be_bytes().to_vec()),
+            (l1, (rb as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (l2, (rb as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (l2, (rb as u64 | 1 << 62).to_be_bytes().to_vec()),
+            (rb, 0u64.to_be_bytes().to_vec()),
+            (rt, (l2 as u64).to_be_bytes().to_vec()),
+            (data_refcount, 0u16.to_be_bytes().to_vec()),
+            (data_refcount, 2u16.to_be_bytes().to_vec()),
+            (l2_refcount, 2u16.to_be_bytes().to_vec()),
+            (l2, (data as u64).to_be_bytes().to_vec()),
+            (l1, (l2 as u64).to_be_bytes().to_vec()),
+            (l2 + 8, load_u64(l2).to_be_bytes().to_vec()),
+        ] {
+            let mut malformed = clean.clone();
+            malformed[at..at + bytes.len()].copy_from_slice(&bytes);
+            state.data.lock().clone_from(&malformed);
+            let result = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                .write(true)
+                .open(DenyImplicitOpenGate::default())
+                .await;
+            let error = match result {
+                Ok(image) => image.validate_active_metadata().await.unwrap_err(),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(*state.data.lock(), malformed);
+        }
+
+        // Shared data and shared L2 tables have accurate clear COPIED bits.
+        let mut shared = clean.clone();
+        for (entry, cluster) in [(l1, l2), (l2, data)] {
+            shared[entry..entry + 8].copy_from_slice(&(cluster as u64).to_be_bytes());
+            let refcount = rb + cluster / 512 * 2;
+            shared[refcount..refcount + 2].copy_from_slice(&2u16.to_be_bytes());
+        }
+        for valid in [clean, shared] {
+            state.data.lock().clone_from(&valid);
+            let image = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                .write(true)
+                .open(DenyImplicitOpenGate::default())
+                .await?;
+            image.validate_active_metadata().await?;
+            assert_eq!(*state.data.lock(), valid);
+            let image = FormatAccess::new(image);
+            image.write(&[0x6b; 512][..], 512).await?;
+            let mut original = [0; 512];
+            image.read(&mut original[..], 0).await?;
+            assert_eq!(original, [0x5a; 512]);
+            image.flush().await?;
+        }
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn validation_does_not_flush_dirty_cache() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let qcow2 = create_image(&state, 2 * 1024 * 1024, 64).await;
+        for cluster in 0..2048 {
+            let mapping = qcow2.prepare_data_mapping(cluster * 512, 512, true).await?;
+            mapping
+                .storage()
+                .write(&[0x55; 512][..], mapping.offset())
+                .await?;
+            qcow2.commit_data_mapping(mapping).await?;
+        }
+        let before = state.data.lock().clone();
+        // More than 32 refblocks exceed the live cache, but a diagnostic scan must not evict it.
+        let _ = qcow2.validate_active_metadata().await;
+        assert_eq!(
+            *state.data.lock(),
+            before,
+            "validation flushed dirty metadata"
+        );
+        qcow2.flush().await?;
+        qcow2.validate_active_metadata().await?;
+        Ok(())
+    }
+
 }
