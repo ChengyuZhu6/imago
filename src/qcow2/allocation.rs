@@ -208,9 +208,14 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             // Allocate clusters before setting up L2 entries
             self.caches.l2_depends_on_rb().await?;
 
-            allocator
+            let allocation = allocator
                 .allocate_clusters(ClusterCount(1), None, false)
-                .await
+                .await?;
+            // Reacquire the direction write lock after incrementing the refcount: a concurrent
+            // flush may have snapshotted the block before the increment. The direction need
+            // not change; taking this lock orders publication after that flush has finished.
+            self.caches.l2_depends_on_rb().await?;
+            Ok(allocation)
         }
     }
 
@@ -243,13 +248,18 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
                 .await?
         };
 
-        Ok(allocated.then(|| {
+        let allocation = allocated.then(|| {
             self.clusters_to_free
                 .pending_guard(ClustersToFreeEntry::data(
                     mandatory_host_cluster,
                     ClusterCount(1),
                 ))
-        }))
+        });
+        if allocation.is_some() && !self.header.external_data_file() {
+            // As above, the write lock orders this increment after any concurrent flush.
+            self.caches.l2_depends_on_rb().await?;
+        }
+        Ok(allocation)
     }
 
     /// Free all clusters in `self.clusters_to_free`.
