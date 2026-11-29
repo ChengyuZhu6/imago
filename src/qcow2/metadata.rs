@@ -536,12 +536,6 @@ impl Header {
             external_data_file,
         };
 
-        // No need to clear autoclear features for read-only images
-        if autoclear_features != 0 && writable {
-            header.v3.autoclear_features = 0;
-            header.write(image).await?;
-        }
-
         if incompatible_features != 0 {
             let feats = (0..64)
                 .filter(|bit| header.v3.incompatible_features & (1u64 << bit) != 0)
@@ -558,6 +552,12 @@ impl Header {
                 "Unrecognized incompatible feature(s) {}",
                 feats.join(", ")
             )));
+        }
+
+        // No need to clear autoclear features for read-only images
+        if autoclear_features != 0 && writable {
+            header.v3.autoclear_features = 0;
+            header.write(image).await?;
         }
 
         Ok(header)
@@ -3215,4 +3215,28 @@ mod tests {
         Ok(())
     }
 
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn autoclear_after_validation() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let storage = MemStorage::new(Arc::clone(&state), false);
+        let mut header = Header::new(16, 4, None, None, None);
+        for incompatible in [1u64 << 63, 0] {
+            header.v3.incompatible_features = incompatible;
+            header.v3.autoclear_features = 1 << 63;
+            header.write(&storage).await?;
+            let before = state.data.lock().clone();
+            let result = Header::load(&storage, false).await;
+            assert_eq!(result.is_ok(), incompatible == 0);
+            assert_eq!(*state.data.lock(), before);
+            let result = Header::load(&storage, true).await;
+            if incompatible != 0 {
+                assert!(result.is_err());
+                assert_eq!(*state.data.lock(), before);
+            } else {
+                result?;
+                assert_eq!(&state.data.lock()[88..96], &[0; 8]);
+            }
+        }
+        Ok(())
+    }
 }
