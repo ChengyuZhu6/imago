@@ -1041,4 +1041,82 @@ mod tests {
             "refcount increment for {host_cluster:?} lost on disk"
         );
     }
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn test_external_data_file_open_mode() -> io::Result<()> {
+        use crate::file::File;
+        use crate::format::gate::ImplicitOpenGate;
+        use crate::FormatDriverBuilder;
+
+        struct DataFileGate(bool);
+
+        #[maybe_async::maybe_async(AFIT)]
+        impl ImplicitOpenGate<File> for DataFileGate {
+            async fn open_format<F: FormatDriverBuilder<File>>(
+                &mut self,
+                builder: F,
+            ) -> io::Result<FormatAccess<File>> {
+                DenyImplicitOpenGate::default().open_format(builder).await
+            }
+
+            async fn open_storage(&mut self, options: StorageOpenOptions) -> io::Result<File> {
+                assert_eq!(options.get_writable(), self.0);
+                File::open(options).await
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("imago-qcow2-external-{}.qcow2", std::process::id()));
+        let data_path = path.with_extension("data");
+        let _cleanup = crate::misc_helpers::DropGuard::new(|| {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&data_path);
+        });
+        std::fs::write(&path, []).unwrap();
+        std::fs::write(&data_path, []).unwrap();
+        let metadata = File::open(StorageOpenOptions::new().filename(&path).write(true)).await?;
+        let data = File::open(StorageOpenOptions::new().filename(&data_path).write(true)).await?;
+        let qcow2 = Qcow2::<File>::create_builder(metadata)
+            .cluster_size(512)
+            .size(1024)
+            .data_file(
+                data_path.file_name().unwrap().to_str().unwrap().to_owned(),
+                data,
+            )
+            .create_open(DenyImplicitOpenGate::default(), |image| {
+                Ok(Qcow2::<File>::builder(image))
+            })
+            .await?;
+        let image = FormatAccess::new(qcow2);
+        image.write(&[0x5au8; 512][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        let original_metadata = std::fs::read(&path).unwrap();
+        let original_data = std::fs::read(&data_path).unwrap();
+        for writable in [false, true] {
+            for implicit in [false, true] {
+                let metadata =
+                    File::open(StorageOpenOptions::new().filename(&path).write(writable)).await?;
+                let qcow2 = if implicit {
+                    let mut qcow2 = Qcow2::<File>::open_image(metadata, writable).await?;
+                    qcow2
+                        .open_implicit_dependencies_gated(DataFileGate(writable))
+                        .await?;
+                    qcow2
+                } else {
+                    Qcow2::<File>::builder(metadata)
+                        .write(writable)
+                        .open(DataFileGate(writable))
+                        .await?
+                };
+                let image = FormatAccess::new(qcow2);
+                let mut buf = [0; 512];
+                image.read(&mut buf[..], 0).await?;
+                assert_eq!(buf, [0x5a; 512]);
+                drop(image);
+                assert_eq!(std::fs::read(&path).unwrap(), original_metadata);
+                assert_eq!(std::fs::read(&data_path).unwrap(), original_data);
+            }
+        }
+        Ok(())
+    }
 }

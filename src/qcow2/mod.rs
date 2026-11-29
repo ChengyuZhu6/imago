@@ -269,7 +269,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         let opts = self
             .storage_open_options
             .clone()
-            .write(true)
+            .write(self.writable)
             .filename(absolute.clone());
 
         let file = gate
