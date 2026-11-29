@@ -395,6 +395,17 @@ impl Header {
             .checked_cluster(header.cluster_bits)
             .ok_or_else(|| invalid_data(format!("Unaligned L1 table: {l1_offset}")))?;
 
+        let entries = header.l1_size.load(Ordering::Relaxed) as u64;
+        let required = header
+            .size
+            .load(Ordering::Relaxed)
+            .div_ceil(1u64 << (2 * header.cluster_bits - 3));
+        if entries > L1Table::MAX_ENTRIES as u64 || entries < required {
+            return Err(invalid_data(
+                "L1 table size does not cover the virtual disk",
+            ));
+        }
+
         let rt_offset = HostOffset(header.refcount_table_offset.load(Ordering::Relaxed));
         rt_offset
             .checked_cluster(header.cluster_bits)
@@ -3187,6 +3198,21 @@ mod tests {
             assert_eq!(names.get(&(FeatureType::Incompatible, 63)).unwrap(), "test");
             assert_eq!(names.len(), 1);
         }
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn validate_l1_geometry() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let storage = MemStorage::new(Arc::clone(&state), false);
+        let mut header = Header::new(16, 4, None, None, None);
+        header.set_size(1);
+        for entries in [0, L1Table::MAX_ENTRIES as u32 + 1, 1] {
+            header.v2.l1_size.store(entries, Ordering::Relaxed);
+            header.write(&storage).await?;
+            let result = Header::load(&storage, false).await;
+            assert_eq!(result.is_ok(), entries == 1);
+        }
+        Ok(())
     }
 
 }
