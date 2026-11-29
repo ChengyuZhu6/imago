@@ -652,6 +652,66 @@ async fn test_parallel_write_with_several_allocations() {
 }
 
 #[tokio::test]
+async fn test_cancelled_physical_discard_keeps_clusters_owned() -> io::Result<()> {
+    let state = Arc::new(MemStorageState::default());
+    let mut qcow2 = crate::test::mem_storage::create_image(&state, 64 * 1024).await;
+    qcow2.set_discard_passthrough(true);
+    let image = FormatAccess::new(qcow2);
+
+    image.write(&[0x11u8; 1024][..], 0).await?;
+    image.flush().await?;
+    image.sync().await?;
+    let old_offset = host_offset(&image, 0).await;
+    assert_eq!(host_offset(&image, 512).await, old_offset + 512);
+    let cluster = old_offset / 512;
+    let reftable = read_u64(&state, 48);
+    let refblock = read_u64(&state, reftable + (cluster / 256) * 8);
+    let refcount_offset = (refblock + (cluster % 256) * 2) as usize;
+    assert!(
+        cluster % 256 < 255,
+        "fixture must keep the run in one refblock"
+    );
+
+    state.hold_discards.store(true, Ordering::Relaxed);
+    // Only metadata flushes run concurrently; no data access holds a discarded mapping.
+    let mut discard = Box::pin(unsafe { image.discard_to_zero_unsafe(0, 1024) });
+    assert!(crate::test::mem_storage::poll_once(discard.as_mut()).is_pending());
+    assert_eq!(*state.held_discards.lock(), [(old_offset, 512)]);
+    // A concurrent flush must observe both final references while discard is pending.
+    image.flush().await?;
+    assert_eq!(
+        &state.data.lock()[refcount_offset..refcount_offset + 4],
+        &[0, 1, 0, 1]
+    );
+    drop(discard);
+    state.hold_discards.store(false, Ordering::Relaxed);
+
+    let new_data = [0x33u8; 1024];
+    image.write(&new_data[..], 1024).await?;
+    for guest_offset in [1024, 1536] {
+        let new_offset = host_offset(&image, guest_offset).await;
+        assert!(new_offset < old_offset || new_offset >= old_offset + 1024);
+    }
+    image.flush().await?;
+    image.sync().await?;
+    MemStorage::new(Arc::clone(&state), false)
+        .settle_writes()
+        .await?;
+    assert!(state.held_discards.lock().is_empty());
+    assert_eq!(*state.discarded.lock(), [(old_offset, 512)]);
+    image.sync().await?;
+    drop(image);
+
+    let reopened = open_image(&state).await;
+    let mut actual = [0xa5u8; 2048];
+    reopened.read(&mut actual[..], 0).await?;
+    assert_eq!(&actual[..1024], &[0u8; 1024]);
+    assert_eq!(&actual[1024..], &new_data);
+    reopened.flush().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_header_publication_can_be_retried() -> io::Result<()> {
     for cancelled in [false, true] {
         for grow_l1 in [false, true] {

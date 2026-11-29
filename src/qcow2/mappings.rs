@@ -1127,6 +1127,49 @@ mod tests {
         Ok(())
     }
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn test_v2_zero_discard_with_header_backing() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let qcow2 = Qcow2::<MemStorage>::create_builder(MemStorage::new(Arc::clone(&state), false))
+            .cluster_size(512)
+            .size(1024)
+            .backing("base.raw".into(), "raw".into())
+            .create_open(DenyImplicitOpenGate::default(), |storage| {
+                Ok(Qcow2::<MemStorage>::builder(storage)
+                    .backing(None)
+                    .write(true))
+            })
+            .await?;
+        let image = FormatAccess::new(qcow2);
+        image.write(&[0x2a; 512][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        state.data.lock()[4..8].copy_from_slice(&2u32.to_be_bytes());
+        let qcow2 = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+            .backing(None)
+            .write(true)
+            .open(DenyImplicitOpenGate::default())
+            .await?;
+        let mut image = FormatAccess::new(qcow2);
+        let error = image.discard_to_zero(0, 512).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        image.flush().await?;
+        drop(image);
+        let backing_state = Arc::new(MemStorageState::default());
+        backing_state.data.lock().resize(1024, 0x77);
+        let backing =
+            FormatAccess::new(Raw::open_image(MemStorage::new(backing_state, false), false).await?);
+        let qcow2 = Qcow2::<MemStorage>::builder(MemStorage::new(state, false))
+            .backing(Some(backing))
+            .open(DenyImplicitOpenGate::default())
+            .await?;
+        let mut actual = [0; 1024];
+        FormatAccess::new(qcow2).read(&mut actual[..], 0).await?;
+        assert_eq!(&actual[..512], &[0x2a; 512]);
+        assert_eq!(&actual[512..], &[0x77; 512]);
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn test_validate_active_metadata() -> io::Result<()> {
         let state = Arc::new(MemStorageState::default());
         let access = FormatAccess::new(create_image(&state, 32768, 16).await);
@@ -1225,4 +1268,93 @@ mod tests {
         Ok(())
     }
 
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn test_discard_passthrough_defaults_to_disabled() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let mut image = FormatAccess::new(create_image(&state, 1024, 16).await);
+        image.write(&[0x5a; 512][..], 0).await?;
+        image.discard_to_zero(0, 512).await?;
+        image.flush().await?;
+        assert!(state.discarded.lock().is_empty());
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn discard_preserves_partial_clusters_with_best_effort_reclaim() -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        for failure in ["none", "sync", "write", "discard"] {
+            let state = Arc::new(MemStorageState::default());
+            let mut qcow2 = create_image(&state, 4096, 16).await;
+            qcow2.set_discard_passthrough(true);
+            let mut image = FormatAccess::new(qcow2);
+            let mut expected = vec![0x5a; 4096];
+            image.write(&expected[..], 0).await?;
+            image.flush().await?;
+            image.sync().await?;
+            let (Mapping::Raw { offset, .. }, _) = image.get_mapping(512, 512).await? else {
+                panic!("expected data cluster");
+            };
+            match failure {
+                "sync" => state.fail_next_sync.store(true, Ordering::Relaxed),
+                "write" => state.fail_next_write.store(true, Ordering::Relaxed),
+                "discard" => state.fail_next_discard.store(true, Ordering::Relaxed),
+                "none" => (),
+                _ => unreachable!(),
+            }
+            // Full middle clusters are freed, while both partial clusters are zeroed by COW.
+            let _ = image.discard_to_zero(256, 1024).await;
+            if failure != "none" {
+                assert!(
+                    state.discarded.lock().is_empty(),
+                    "release before {failure} recovery"
+                );
+            }
+            image.discard_to_zero(256, 1024).await?;
+            image.flush().await?;
+            image.sync().await?;
+            expected[256..1280].fill(0);
+            let mut actual = vec![0; 4096];
+            image.read(&mut actual[..], 0).await?;
+            assert_eq!(actual, expected, "{failure}");
+            if matches!(failure, "none" | "discard") {
+                assert_eq!(
+                    state.discarded.lock().contains(&(offset, 512)),
+                    failure == "none"
+                );
+            }
+            image.write(&[0xa5; 512][..], 2048).await?;
+            image.flush().await?;
+            image.sync().await?;
+            expected[2048..2560].fill(0xa5);
+            let (
+                Mapping::Raw {
+                    offset: released, ..
+                },
+                _,
+            ) = image.get_mapping(3584, 512).await?
+            else {
+                panic!("expected data cluster");
+            };
+            image.discard_to_backing(3584, 512).await?;
+            expected[3584..].fill(0);
+            image.flush().await?;
+            image.sync().await?;
+            let cluster = released / 512;
+            let rb = state.read_u64(state.read_u64(48) + cluster / 256 * 8);
+            let refcount = (rb + cluster % 256 * 2) as usize;
+            assert_eq!(
+                &state.data.lock()[refcount..refcount + 2],
+                &[0, 0],
+                "discard-to-backing leaked its cluster"
+            );
+            drop(image);
+            let qcow2 = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                .open(DenyImplicitOpenGate::default())
+                .await?;
+            FormatAccess::new(qcow2).read(&mut actual[..], 0).await?;
+            assert_eq!(actual, expected, "reopened {failure}");
+        }
+        Ok(())
+    }
 }

@@ -107,3 +107,10 @@ by `flush()`. The old table can leak rather than becoming reusable while it may
 still be referenced on disk. An error from resize therefore does not imply that
 the old size was restored. Finish outstanding I/O and flush before reopening the
 image. No on-disk corruption flag or permanent in-memory failure state is added.
+
+Physical discard of released QCOW2 data clusters is disabled by default. Enable
+`Qcow2::set_discard_passthrough(true)` to reclaim host storage at the cost of
+additional I/O. Completed discard errors are advisory and are not retried.
+Cancelled discards can leak space because clusters stay owned while discarded
+I/O may still complete. Shared clusters are never physically discarded. QCOW2
+v2 zero-discard keeps its existing unsupported behavior.

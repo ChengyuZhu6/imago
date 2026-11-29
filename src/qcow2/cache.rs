@@ -200,6 +200,18 @@ impl<S: Storage> MetadataCaches<S> {
         Ok(())
     }
 
+    /// Flush removed L2 mappings before passing their storage ranges to physical discard.
+    pub async fn flush_l2(&self) -> io::Result<()> {
+        let dir = self.direction.read().await;
+        if *dir == CacheDependency::L2DependsOnRb {
+            self.rb.flush().await?;
+            self.file.flush().await?;
+            self.file.sync().await?;
+        }
+        self.l2.flush().await?;
+        self.file.flush().await
+    }
+
     /// Flush both L2 and refblock cache to disk.
     pub async fn flush_all(&self) -> io::Result<()> {
         let dir = self.direction.read().await;

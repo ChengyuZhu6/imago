@@ -392,6 +392,17 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         self.backing_set = true;
     }
 
+    /// Enable best-effort physical discard of released data clusters; disabled by default.
+    ///
+    /// This adds host I/O for cluster releases, including COW replacements. Errors do not
+    /// queue retries. Cancellation can leak clusters: their final references remain owned
+    /// while an outstanding discard could still complete. Shared snapshot clusters are kept.
+    pub fn set_discard_passthrough(&mut self, enabled: bool) {
+        if let Some(allocator) = self.allocator.as_mut() {
+            allocator.get_mut().discard_passthrough = enabled;
+        }
+    }
+
     /// Get the data storage object.
     ///
     /// If we have an external data file, return that.  Otherwise, return the image (metadata)
