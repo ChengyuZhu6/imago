@@ -338,6 +338,10 @@ impl Header {
             return Err(invalid_data("Not a qcow2 file"));
         }
 
+        if header.crypt_method != 0 {
+            return Err(invalid_data("Encrypted qcow2 images are not supported"));
+        }
+
         let v3header_base = if header.version == 2 {
             V3HeaderBase::default()
         } else if header.version == 3 {
@@ -3153,4 +3157,18 @@ mod tests {
             .count();
         assert_eq!(clobbered, 0, "bytes after the L1 table were overwritten");
     }
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn reject_encrypted_header() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let storage = MemStorage::new(Arc::clone(&state), false);
+        let mut header = Header::new(16, 4, None, None, None);
+        header.v2.crypt_method = 1;
+        header.write(&storage).await?;
+        let before = state.data.lock().clone();
+        let result = Header::load(&storage, true).await;
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(*state.data.lock(), before);
+        Ok(())
+    }
+
 }
