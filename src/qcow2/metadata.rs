@@ -563,6 +563,21 @@ impl Header {
 
         // No need to clear autoclear features for read-only images
         if autoclear_features != 0 && writable {
+            // Validate the tables before this header write can modify a rejected image.
+            L1Table::load(
+                image,
+                &header,
+                header.l1_table_offset().cluster(header.cluster_bits()),
+                header.l1_table_entries(),
+            )
+            .await?;
+            RefTable::load(
+                image,
+                &header,
+                header.reftable_offset().cluster(header.cluster_bits()),
+                header.reftable_entries(),
+            )
+            .await?;
             header.v3.autoclear_features = 0;
             header.write(image).await?;
         }
