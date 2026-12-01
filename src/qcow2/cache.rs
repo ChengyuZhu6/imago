@@ -39,13 +39,29 @@ impl<S: Storage> AsyncLruCacheBackend for L2CacheBackend<S> {
     async fn load(&self, l2_cluster: HostCluster) -> io::Result<L2Table> {
         trace!("Loading L2 table");
 
-        L2Table::load(
+        let table = L2Table::load(
             self.file.as_ref(),
             &self.header,
             l2_cluster,
             self.header.l2_entries(),
         )
-        .await
+        .await?;
+        let allocation_start = self.header.allocation_start();
+        if l2_cluster < allocation_start && !self.header.external_data_file() {
+            for index in 0..table.entries() {
+                if let Some((start, count)) = table
+                    .get(index)
+                    .allocation(self.header.cluster_bits(), false)
+                {
+                    if start + count > allocation_start {
+                        return Err(invalid_data(
+                            "Persisted QCOW2 data extends beyond the original file",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(table)
     }
 
     async fn flush(&self, l2_cluster: HostCluster, l2_table: &L2Table) -> io::Result<()> {

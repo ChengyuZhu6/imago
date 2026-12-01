@@ -322,6 +322,9 @@ pub(super) struct Header {
     /// Whether an external data file is required.
     external_data_file: bool,
 
+    /// First cluster beyond the file at open, whose ownership can be established locally.
+    allocation_start: AtomicU64,
+
     /// Serialize changes to mutable header fields and their publication.
     pub(super) publication_lock: Mutex<()>,
     /// A failed or cancelled header publication needs to be repeated by flush.
@@ -367,6 +370,12 @@ impl Header {
             return Err(invalid_data(format!(
                 "Invalid cluster size: {cluster_size}; must be between {MIN_CLUSTER_SIZE} and {MAX_CLUSTER_SIZE}",
             )));
+        }
+        let file_size = image.size()?;
+        if file_size > MAX_FILE_LENGTH {
+            return Err(invalid_data(
+                "QCOW2 file exceeds the supported offset range",
+            ));
         }
 
         let min_header_size = V2Header::ON_DISK_SIZE + V3HeaderBase::ON_DISK_SIZE;
@@ -536,6 +545,7 @@ impl Header {
             backing_filename,
             extensions,
             external_data_file,
+            allocation_start: file_size.div_ceil(cluster_size as u64).into(),
             publication_lock: Default::default(),
             modified: false.into(),
         };
@@ -708,6 +718,7 @@ impl Header {
             backing_filename,
             extensions,
             external_data_file: has_external_data_file,
+            allocation_start: 0.into(),
             publication_lock: Default::default(),
             modified: false.into(),
         }
@@ -792,7 +803,17 @@ impl Header {
             Ordering::Relaxed,
         );
 
+        self.allocation_start.store(
+            new_header.allocation_start.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+
         Ok(())
+    }
+
+    /// First cluster whose ownership does not depend on unvisited persisted mappings.
+    pub fn allocation_start(&self) -> HostCluster {
+        HostCluster(self.allocation_start.load(Ordering::Relaxed))
     }
 
     /// Guest disk size.
@@ -1555,6 +1576,7 @@ impl L2Entry {
         guest_cluster: GuestCluster,
         cluster_bits: u32,
         external_data_file: bool,
+        allocation_start: HostCluster,
     ) -> io::Result<L2Mapping> {
         let mapping = if let Some((offset, length)) = self.compressed_range(cluster_bits) {
             L2Mapping::Compressed {
@@ -1576,7 +1598,9 @@ impl L2Entry {
 
             L2Mapping::Zero {
                 host_cluster,
-                copied: host_cluster.is_some() && self.is_copied(),
+                copied: self.is_copied()
+                    && host_cluster
+                        .is_some_and(|cluster| external_data_file || cluster >= allocation_start),
             }
         } else if let Some(host_offset) = self.cluster_offset(external_data_file) {
             let host_cluster = host_offset.checked_cluster(cluster_bits).ok_or_else(|| {
@@ -1588,7 +1612,8 @@ impl L2Entry {
 
             L2Mapping::DataFile {
                 host_cluster,
-                copied: self.is_copied(),
+                copied: self.is_copied()
+                    && (external_data_file || host_cluster >= allocation_start),
             }
         } else {
             L2Mapping::Backing {
@@ -1786,6 +1811,9 @@ pub(super) struct L2Table {
     /// log2 of the cluster size.
     cluster_bits: u32,
 
+    /// Old data allocations require COW even when their persisted COPIED bit is set.
+    allocation_start: HostCluster,
+
     /// Whether this image uses an external data file.
     external_data_file: bool,
 
@@ -1832,6 +1860,7 @@ impl L2Table {
             data: data.into_boxed_slice(),
             cluster_bits: header.cluster_bits(),
             external_data_file: header.external_data_file(),
+            allocation_start: header.allocation_start(),
             modified: true.into(),
             writer_lock: Default::default(),
             writeback_lock: Default::default(),
@@ -1841,7 +1870,12 @@ impl L2Table {
     /// Look up a cluster mapping.
     pub fn get_mapping(&self, lookup_cluster: GuestCluster) -> io::Result<L2Mapping> {
         self.get(lookup_cluster.l2_index(self.cluster_bits))
-            .into_mapping(lookup_cluster, self.cluster_bits, self.external_data_file)
+            .into_mapping(
+                lookup_cluster,
+                self.cluster_bits,
+                self.external_data_file,
+                self.allocation_start,
+            )
     }
 
     /// Allow modifying this L2 table.
@@ -1984,6 +2018,7 @@ impl L2TableWriteGuard {
                 GuestCluster(0), // only used for backing, which we ignore
                 self.table.cluster_bits,
                 self.table.external_data_file,
+                self.table.allocation_start,
             )? {
                 L2Mapping::DataFile {
                     host_cluster,
@@ -2067,6 +2102,7 @@ impl Table for L2Table {
             data,
             cluster_bits: header.cluster_bits(),
             external_data_file: header.external_data_file(),
+            allocation_start: header.allocation_start(),
             modified: true.into(),
             writer_lock: Default::default(),
             writeback_lock: Default::default(),
@@ -2122,12 +2158,17 @@ impl Table for L2Table {
     }
 }
 
-impl Clone for L2Table {
-    fn clone(&self) -> Self {
+impl L2Table {
+    /// Copy a table, retaining data ownership flags when the old table was exclusive.
+    pub fn clone(&self, preserve_copied: bool) -> Self {
         let mut data = Vec::with_capacity(self.data.len());
         for entry in &self.data {
-            // None of these can be `copied`
-            let entry = entry.get().without_copied();
+            let entry = entry.get();
+            let entry = if preserve_copied {
+                entry
+            } else {
+                entry.without_copied()
+            };
             data.push(AtomicL2Entry(AtomicU64::new(entry.0)));
         }
 
@@ -2138,6 +2179,7 @@ impl Clone for L2Table {
             data: data.into_boxed_slice(),
             cluster_bits: self.cluster_bits,
             external_data_file: self.external_data_file,
+            allocation_start: self.allocation_start,
             modified,
             writer_lock: Default::default(),
             writeback_lock: Default::default(),

@@ -279,7 +279,9 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
 
         let l1_entry = self.l1_table.read().await.get(offset.l1_index(cb));
         if let Some(l2_offset) = l1_entry.l2_offset() {
-            if writable && !l1_entry.is_copied() {
+            if writable
+                && (!l1_entry.is_copied() || l2_offset.cluster(cb) < self.header.allocation_start())
+            {
                 return Ok(None);
             }
             let l2_cluster = l2_offset.checked_cluster(cb).ok_or_else(|| {
@@ -309,10 +311,6 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
 
         let mut l1_locked = self.l1_table.write().await;
         let l1_index = offset.l1_index(cb);
-        if !l1_locked.in_bounds(l1_index) {
-            l1_locked = self.grow_l1_table(l1_locked, l1_index).await?;
-        }
-
         let l1_entry = l1_locked.get(l1_index);
         let mut l2_table = if let Some(l2_offset) = l1_entry.l2_offset() {
             let l2_cluster = l2_offset.checked_cluster(cb).ok_or_else(|| {
@@ -322,14 +320,21 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             })?;
 
             let l2 = self.caches.l2_get_or_insert(l2_cluster).await?;
-            if l1_entry.is_copied() {
+            self.check_l2_entry(&l2, offset.cluster(cb)).await?;
+            if l1_entry.is_copied() && l2_cluster >= self.header.allocation_start() {
                 return Ok(l2);
             }
 
-            L2Table::clone(&l2)
+            L2Table::clone(&l2, l1_entry.is_copied())
         } else {
             L2Table::new_cleared(&self.header)
         };
+
+        if !l1_locked.in_bounds(l1_index)
+            || l1_locked.get_cluster().unwrap() < self.header.allocation_start()
+        {
+            l1_locked = self.grow_l1_table(l1_locked, l1_index).await?;
+        }
 
         let l2_allocation = self.allocate_meta_cluster().await?;
         l2_table.set_cluster(l2_allocation.cluster());

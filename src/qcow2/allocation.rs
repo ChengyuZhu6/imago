@@ -131,6 +131,9 @@ pub(super) struct Allocator<S: Storage> {
     /// Metadata clusters, including shared L2 tables, that data must never overwrite.
     metadata_clusters: BTreeSet<u64>,
 
+    /// Old clusters are never allocated or physically discarded without a global ownership scan.
+    allocation_start: HostCluster,
+
     /// The first free cluster index in the qcow2 file, to speed up allocation.
     first_free_cluster: HostCluster,
 
@@ -376,11 +379,23 @@ impl<S: Storage> Allocator<S> {
             file: image,
             reftable,
             metadata_clusters,
-            first_free_cluster: HostCluster(0),
+            allocation_start: header.allocation_start(),
+            first_free_cluster: header.allocation_start(),
             header,
             caches,
             clusters_to_free,
         };
+        let file_clusters = allocator
+            .file
+            .size()?
+            .div_ceil(allocator.header.cluster_size() as u64);
+        if allocator
+            .metadata_clusters
+            .last()
+            .is_some_and(|&cluster| cluster >= file_clusters)
+        {
+            return Err(invalid_data("QCOW2 metadata extends beyond the file"));
+        }
         for &cluster in &allocator.metadata_clusters {
             allocator
                 .check_refcount(HostCluster(cluster), ClusterCount(1), false, 1)
@@ -529,7 +544,7 @@ impl<S: Storage> Allocator<S> {
     ) -> io::Result<PendingClusters> {
         let mut index = self.first_free_cluster;
         loop {
-            if end_cluster == Some(index) {
+            if end_cluster.is_some_and(|end| index >= end) {
                 return Err(io::Error::other("Maximum cluster index reached"));
             }
 
@@ -620,6 +635,12 @@ impl<S: Storage> Allocator<S> {
     /// Return `Ok(true)` if allocation was successful, or `Ok(false)` if the cluster was already
     /// allocated before.
     async fn allocate_cluster_at(&mut self, index: HostCluster) -> io::Result<bool> {
+        if index < self.allocation_start {
+            return Ok(false);
+        }
+        if index.offset(self.header.cluster_bits()) > MAX_OFFSET {
+            return Err(io::Error::other("Cannot grow qcow2 file any further"));
+        }
         let rb_bits = self.header.rb_bits();
         let (rt_index, rb_index) = index.rt_rb_indices(rb_bits);
 
@@ -704,8 +725,12 @@ impl<S: Storage> Allocator<S> {
         } else {
             // Place the refblock such that it covers itself.  Its refcount is stored only in
             // itself, so until it is referenced, there is nothing that could be leaked.
-            new_rb.set_cluster(rb_cluster);
-            new_rb.lock_write().await.increment(0)?;
+            let cluster = cmp::max(rb_cluster, self.allocation_start);
+            new_rb.set_cluster(cluster);
+            new_rb
+                .lock_write()
+                .await
+                .increment(cluster.rb_index(self.header.rb_bits()))?;
             None
         };
         new_rb.write(self.file.as_ref()).await?;
@@ -874,9 +899,10 @@ impl<S: Storage> Allocator<S> {
             return;
         }
 
-        if start < self.first_free_cluster {
-            self.first_free_cluster = start;
-        }
+        self.first_free_cluster = cmp::min(
+            self.first_free_cluster,
+            cmp::max(start, self.allocation_start),
+        );
 
         let rb_bits = self.header.rb_bits();
         let rb_entries = 1 << rb_bits;
@@ -891,7 +917,11 @@ impl<S: Storage> Allocator<S> {
                     let end = rb_index + in_rb_count;
                     let mut i = rb_index;
                     while i < end {
-                        if discard && refblock.get(i) == 1 {
+                        if discard
+                            && HostCluster::from_ref_indices(rt_index, i, rb_bits)
+                                >= self.allocation_start
+                            && refblock.get(i) == 1
+                        {
                             let first = i;
                             while i < end && refblock.get(i) == 1 {
                                 i += 1;
@@ -918,7 +948,10 @@ impl<S: Storage> Allocator<S> {
                             if let Err(err) = rb.decrement(i) {
                                 event!(Level::WARN, "Failed to free cluster: {err}");
                             }
-                            if refblock.get(i) == 0 {
+                            if refblock.get(i) == 0
+                                && HostCluster::from_ref_indices(rt_index, i, rb_bits)
+                                    >= self.allocation_start
+                            {
                                 self.metadata_clusters
                                     .remove(&HostCluster::from_ref_indices(rt_index, i, rb_bits).0);
                             }
@@ -1047,6 +1080,7 @@ mod tests {
             file: Arc::clone(&null),
             reftable: old_reftable,
             metadata_clusters: BTreeSet::new(),
+            allocation_start: HostCluster(0),
             first_free_cluster: rb_a_cluster,
             header: Arc::clone(&header),
             caches: Arc::clone(&caches),
