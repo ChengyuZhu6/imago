@@ -791,3 +791,32 @@ async fn interrupted_header_publication_can_be_retried() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn enable_write_retries_cancelled_autoclear() -> io::Result<()> {
+    let state = Arc::new(MemStorageState::default());
+    let image = create_image(&state, 32768).await;
+    image.flush().await?;
+    drop(image);
+    state.data.lock()[88..96].copy_from_slice(&(1u64 << 63).to_be_bytes());
+    let mut image =
+        Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), false).await?;
+    *state.hold_range.lock() = Some(88..96);
+    state.hold_writes.store(true, Ordering::Relaxed);
+    let mut enable = Box::pin(image.enable_write());
+    assert!(crate::test::mem_storage::poll_once(enable.as_mut()).is_pending());
+    assert_eq!(state.held.lock().len(), 1);
+    drop(enable);
+    assert!(!image.writable());
+    state.hold_writes.store(false, Ordering::Relaxed);
+    image.enable_write().await?;
+    assert!(image.writable());
+    assert!(state.held.lock().is_empty());
+    assert_eq!(state.read_u64(88), 0);
+    let image = FormatAccess::new(image);
+    image.write(&[0x5a; 512][..], 0).await?;
+    image.flush().await?;
+    let mut data = [0; 512];
+    image.read(&mut data[..], 0).await?;
+    assert_eq!(data, [0x5a; 512]);
+    Ok(())
+}

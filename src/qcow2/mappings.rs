@@ -1174,6 +1174,110 @@ mod tests {
     }
 
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn corrupt_allocations_are_rejected_before_io() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let image = FormatAccess::new(create_image(&state, 32768, 16).await);
+        image.write(&[0x5a; 1024][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        let clean = state.data.lock().clone();
+        let l1 = state.read_u64(40) as usize;
+        let l2 = (state.read_u64(l1 as u64) & !(1 << 63)) as usize;
+        let data = (state.read_u64(l2 as u64) & !(1 << 63)) as usize;
+        let rt = state.read_u64(48) as usize;
+        let rb = state.read_u64(rt as u64) as usize;
+        for (at, bytes) in [
+            (40, (rt as u64).to_be_bytes().to_vec()),
+            (l1, (rb as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (l2, (rb as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (l2, (rb as u64 | 1 << 62).to_be_bytes().to_vec()),
+            (l2, (l2 as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (l2, (l1 as u64 | 1 << 63).to_be_bytes().to_vec()),
+            (rb, 0u16.to_be_bytes().to_vec()),
+            (rt, (l2 as u64).to_be_bytes().to_vec()),
+            (rb + data / 512 * 2, 0u16.to_be_bytes().to_vec()),
+            (rb + data / 512 * 2, 2u16.to_be_bytes().to_vec()),
+            (rb + l2 / 512 * 2, 2u16.to_be_bytes().to_vec()),
+        ] {
+            let mut malformed = clean.clone();
+            malformed[at..at + bytes.len()].copy_from_slice(&bytes);
+            for operation in 0..3 {
+                state.data.lock().clone_from(&malformed);
+                let result = Qcow2::<MemStorage>::open_image(
+                    MemStorage::new(Arc::clone(&state), false),
+                    true,
+                )
+                .await;
+                let error = match result {
+                    Err(error) => error,
+                    Ok(image) => {
+                        let mut image = FormatAccess::new(image);
+                        match operation {
+                            0 => image.read(&mut [0u8; 512][..], 0).await,
+                            1 => image.write(&[0x77; 512][..], 0).await,
+                            _ => image.discard_to_zero(0, 512).await,
+                        }
+                        .unwrap_err()
+                    }
+                };
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "offset {at}");
+                assert_eq!(*state.data.lock(), malformed, "offset {at}");
+            }
+        }
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn writable_open_defers_l2_validation() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let image = FormatAccess::new(create_image(&state, 32768, 16).await);
+        image.write(&[0x5a; 512][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        let l1 = state.read_u64(40);
+        let l2 = state.read_u64(l1) & !(1 << 63);
+        state.data.lock()[l2 as usize..l2 as usize + 8].copy_from_slice(&2u64.to_be_bytes());
+        let before = state.data.lock().clone();
+        let image =
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true)
+                .await?;
+        let error = FormatAccess::new(image)
+            .read(&mut [0u8; 512][..], 0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(*state.data.lock(), before);
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn clear_copied_with_one_reference_remains_writable() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let image = FormatAccess::new(create_image(&state, 32768, 16).await);
+        image.write(&[0x5a; 1024][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        let l1 = state.read_u64(40);
+        let l2 = state.read_u64(l1) & !(1 << 63);
+        let data = state.read_u64(l2) & !(1 << 63);
+        for (entry, offset) in [(l1, l2), (l2, data)] {
+            state.data.lock()[entry as usize..entry as usize + 8]
+                .copy_from_slice(&offset.to_be_bytes());
+        }
+        let image = FormatAccess::new(
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true)
+                .await?,
+        );
+        image.write(&[0x77; 512][..], 0).await?;
+        let mut data = [0; 1024];
+        image.read(&mut data[..], 0).await?;
+        assert_eq!(&data[..512], &[0x77; 512]);
+        assert_eq!(&data[512..], &[0x5a; 512]);
+        image.flush().await?;
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn test_discard_passthrough_defaults_to_disabled() -> io::Result<()> {
         let state = Arc::new(MemStorageState::default());
         let mut image = FormatAccess::new(create_image(&state, 1024, 16).await);

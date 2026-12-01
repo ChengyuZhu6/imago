@@ -1081,6 +1081,29 @@ mod tests {
     }
     #[cfg(feature = "async")]
     #[tokio::test]
+    async fn cancelled_unpublished_reftable_keeps_metadata_protection() -> io::Result<()> {
+        use crate::test::mem_storage::{create_image, poll_once, MemStorageState};
+        use std::sync::atomic::Ordering;
+
+        let state = Arc::new(MemStorageState::default());
+        let image = create_image(&state, 65536).await;
+        let mut allocator = image.allocator().await?;
+        let before = allocator.metadata_clusters.clone();
+        let offset = (1u64 << image.header.rb_bits()) << image.header.cluster_bits();
+        *state.hold_range.lock() = Some(offset..offset + 512);
+        state.hold_writes.store(true, Ordering::Relaxed);
+        let mut grow = Box::pin(allocator.grow_reftable(32768));
+        assert!(poll_once(grow.as_mut()).is_pending());
+        assert_eq!(state.held.lock().len(), 1);
+        drop(grow);
+        assert_eq!(allocator.metadata_clusters, before);
+        state.hold_writes.store(false, Ordering::Relaxed);
+        image.metadata.settle_writes().await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
     async fn interrupted_refcount_publication_can_be_retried() -> io::Result<()> {
         use crate::test::mem_storage::{create_image, poll_once, MemStorage, MemStorageState};
         use std::sync::atomic::Ordering;
