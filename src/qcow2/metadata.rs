@@ -3261,6 +3261,61 @@ mod tests {
     }
 
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn rejected_open_preserves_autoclear() -> io::Result<()> {
+        use crate::format::drivers::FormatDriverInstance;
+        use crate::qcow2::Qcow2;
+        use crate::test::mem_storage::create_image;
+        use crate::FormatDriverBuilder;
+
+        let state = Arc::new(MemStorageState::default());
+        let image = create_image(&state, 1024).await;
+        image.flush().await?;
+        drop(image);
+        let l1 = state.read_u64(40) as usize;
+        let reftable = state.read_u64(48) as usize;
+        state.data.lock()[88..96].copy_from_slice(&(1u64 << 63).to_be_bytes());
+        let clean = state.data.lock().clone();
+
+        for (offset, value) in [(40, 1u64 << 56), (48, 1 << 56), (l1, 2), (reftable, 1)] {
+            let mut malformed = clean.clone();
+            malformed[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+            for builder in [false, true] {
+                state.data.lock().clone_from(&malformed);
+                let storage = MemStorage::new(Arc::clone(&state), false);
+                let result = if builder {
+                    Qcow2::<MemStorage>::builder(storage)
+                        .write(true)
+                        .open(crate::DenyImplicitOpenGate::default())
+                        .await
+                } else {
+                    Qcow2::<MemStorage>::open_image(storage, true).await
+                };
+                let error = result.err().unwrap_or_else(|| {
+                    panic!("Accepted invalid table at offset {offset} using builder={builder}")
+                });
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    *state.data.lock() == malformed,
+                    "Rejected open modified the image at invalid table offset {offset}"
+                );
+            }
+        }
+
+        state.data.lock().clone_from(&clean);
+        let readonly =
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), false)
+                .await?;
+        drop(readonly);
+        assert_eq!(*state.data.lock(), clean);
+        let writable =
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true)
+                .await?;
+        drop(writable);
+        assert_eq!(&state.data.lock()[88..96], &[0; 8]);
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn autoclear_after_validation() -> io::Result<()> {
         let state = Arc::new(MemStorageState::default());
         let storage = MemStorage::new(Arc::clone(&state), false);
