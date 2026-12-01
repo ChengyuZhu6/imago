@@ -6,6 +6,7 @@
 use super::*;
 use crate::sync_primitives::MutexGuard;
 use parking_lot::Mutex as SyncMutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use tracing::{event, warn, Level};
 
@@ -127,6 +128,9 @@ pub(super) struct Allocator<S: Storage> {
     /// Qcow2 refcount table.
     reftable: RefTable,
 
+    /// Metadata clusters, including shared L2 tables, that data must never overwrite.
+    metadata_clusters: BTreeSet<u64>,
+
     /// The first free cluster index in the qcow2 file, to speed up allocation.
     first_free_cluster: HostCluster,
 
@@ -154,6 +158,36 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             .ok_or_else(|| io::Error::other("Image is read-only"))?
             .lock()
             .await)
+    }
+
+    /// Reject data that overlaps metadata or lacks the ownership required by its mapping.
+    pub(super) async fn check_l2_entry(
+        &self,
+        l2: &L2Table,
+        cluster: GuestCluster,
+    ) -> io::Result<()> {
+        if let Some(allocator) = &self.allocator {
+            if !self.header.external_data_file() {
+                let entry = l2.get(cluster.l2_index(self.header.cluster_bits()));
+                if let Some((start, count)) = entry.allocation(self.header.cluster_bits(), false) {
+                    let allocator = allocator.lock().await;
+                    if allocator
+                        .metadata_clusters
+                        .range(start.0..start.0 + count.0)
+                        .next()
+                        .is_some()
+                    {
+                        return Err(invalid_data("QCOW2 data overlaps metadata"));
+                    }
+                    allocator
+                        .check_refcount(start, count, entry.is_copied(), 1)
+                        .await?;
+                } else if entry.is_copied() {
+                    return Err(invalid_data("Unallocated data cluster has COPIED bit set"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Allocate one metadata cluster.
@@ -285,7 +319,9 @@ impl<S: Storage> Allocator<S> {
         header: Arc<Header>,
         caches: Arc<MetadataCaches<S>>,
         clusters_to_free: Arc<ClustersToFreeList>,
+        l1: &RwLock<L1Table>,
     ) -> io::Result<Self> {
+        let l1 = l1.read().await;
         let cb = header.cluster_bits();
         let rt_offset = header.reftable_offset();
         let rt_cluster = rt_offset
@@ -300,15 +336,92 @@ impl<S: Storage> Allocator<S> {
         )
         .await?;
 
-        Ok(Allocator {
+        let mut metadata_clusters = BTreeSet::new();
+        for (start, count) in [
+            (HostCluster(0), ClusterCount(1)),
+            (l1.get_cluster().unwrap(), l1.cluster_count()),
+            (rt_cluster, reftable.cluster_count()),
+        ] {
+            for cluster in start.0..start.0 + count.0 {
+                if !metadata_clusters.insert(cluster) {
+                    return Err(invalid_data("QCOW2 metadata overlaps"));
+                }
+            }
+        }
+        for index in 0..reftable.entries() {
+            if let Some(offset) = reftable.get(index).refblock_offset() {
+                if !metadata_clusters.insert(offset.cluster(cb).0) {
+                    return Err(invalid_data("QCOW2 refcount block overlaps metadata"));
+                }
+            }
+        }
+        let mut l2_clusters = BTreeMap::new();
+        for index in 0..l1.entries() {
+            let entry = l1.get(index);
+            if let Some(offset) = entry.l2_offset() {
+                let cluster = offset.cluster(cb).0;
+                if metadata_clusters.contains(&cluster) {
+                    return Err(invalid_data("QCOW2 L2 table overlaps metadata"));
+                }
+                let (references, copied) = l2_clusters.entry(cluster).or_insert((0u64, false));
+                *references += 1;
+                *copied |= entry.is_copied();
+            } else if entry.is_copied() {
+                return Err(invalid_data("Unallocated L2 table has COPIED bit set"));
+            }
+        }
+        metadata_clusters.extend(l2_clusters.keys());
+        let allocator = Allocator {
             discard_passthrough: false,
             file: image,
             reftable,
+            metadata_clusters,
             first_free_cluster: HostCluster(0),
             header,
             caches,
             clusters_to_free,
-        })
+        };
+        for &cluster in &allocator.metadata_clusters {
+            allocator
+                .check_refcount(HostCluster(cluster), ClusterCount(1), false, 1)
+                .await?;
+        }
+        for (cluster, (references, copied)) in l2_clusters {
+            if copied && references != 1 {
+                return Err(invalid_data("Shared QCOW2 L2 table has COPIED bit set"));
+            }
+            allocator
+                .check_refcount(HostCluster(cluster), ClusterCount(1), copied, references)
+                .await?;
+        }
+        Ok(allocator)
+    }
+
+    /// Validate only the allocation being accessed, using the refblock cache.
+    async fn check_refcount(
+        &self,
+        start: HostCluster,
+        count: ClusterCount,
+        copied: bool,
+        references: u64,
+    ) -> io::Result<()> {
+        for cluster in start.0..start.0 + count.0 {
+            let (rt_index, rb_index) = HostCluster(cluster).rt_rb_indices(self.header.rb_bits());
+            let Some(offset) = self.reftable.get(rt_index).refblock_offset() else {
+                return Err(invalid_data(
+                    "Referenced QCOW2 cluster has no refcount block",
+                ));
+            };
+            let rb = self
+                .caches
+                .rb_get_or_insert(offset.cluster(self.header.cluster_bits()))
+                .await?;
+            let refcount = rb.get(rb_index);
+            if refcount < references || (copied && refcount != 1) {
+                return Err(invalid_data("Invalid QCOW2 refcount or COPIED bit"));
+            }
+        }
+        Ok(())
     }
 
     /// Free all clusters in `self.clusters_to_free` (i.e. decrement their refcount).
@@ -422,6 +535,9 @@ impl<S: Storage> Allocator<S> {
 
             let alloc_count = self.allocate_clusters_at(index, count).await?;
             if alloc_count == count {
+                if metadata {
+                    self.metadata_clusters.extend(index.0..index.0 + count.0);
+                }
                 let to_free_entry = if metadata {
                     ClustersToFreeEntry::metadata(index, count)
                 } else {
@@ -597,6 +713,8 @@ impl<S: Storage> Allocator<S> {
 
         self.reftable
             .enter_refblock(rt_index, &new_rb, new_rb_allocation)?;
+        self.metadata_clusters
+            .insert(new_rb.get_cluster().unwrap().0);
         self.reftable.write(self.file.as_ref()).await?;
 
         let new_rb = Arc::new(new_rb);
@@ -725,6 +843,10 @@ impl<S: Storage> Allocator<S> {
         let _header_lock = self.header.publication_lock.lock().await;
         self.header.set_reftable(&new_rt)?;
         let mut old_reftable = mem::replace(&mut self.reftable, new_rt);
+        self.metadata_clusters
+            .extend(refblocks.iter().map(|rb| rb.get_cluster().unwrap().0));
+        self.metadata_clusters
+            .extend(index.0..index.0 + rt_clusters.0);
         self.header
             .write_reftable_pointer(self.file.as_ref())
             .await?;
@@ -788,10 +910,17 @@ impl<S: Storage> Allocator<S> {
                             rb = refblock.lock_write().await;
                             for index in first..i {
                                 rb.decrement(index).unwrap();
+                                self.metadata_clusters.remove(
+                                    &HostCluster::from_ref_indices(rt_index, index, rb_bits).0,
+                                );
                             }
                         } else {
                             if let Err(err) = rb.decrement(i) {
                                 event!(Level::WARN, "Failed to free cluster: {err}");
+                            }
+                            if refblock.get(i) == 0 {
+                                self.metadata_clusters
+                                    .remove(&HostCluster::from_ref_indices(rt_index, i, rb_bits).0);
                             }
                             i += 1;
                         }
@@ -917,6 +1046,7 @@ mod tests {
             discard_passthrough: false,
             file: Arc::clone(&null),
             reftable: old_reftable,
+            metadata_clusters: BTreeSet::new(),
             first_free_cluster: rb_a_cluster,
             header: Arc::clone(&header),
             caches: Arc::clone(&caches),
@@ -987,13 +1117,12 @@ mod tests {
                 qcow2.flush().await?;
                 qcow2.sync().await?;
                 assert!(state.held.lock().is_empty());
-                qcow2.validate_active_metadata().await?;
                 let reopened =
                     Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
                         .write(true)
                         .open(crate::DenyImplicitOpenGate::default())
                         .await?;
-                reopened.validate_active_metadata().await?;
+                drop(reopened);
             }
         }
         Ok(())

@@ -63,6 +63,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             false
         };
 
+        self.check_l2_entry(&l2_table.table, cluster).await?;
         let existing_mapping = l2_table.get_mapping(cluster)?;
         if let L2Mapping::DataFile {
             host_cluster,

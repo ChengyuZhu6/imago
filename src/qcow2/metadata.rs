@@ -161,7 +161,7 @@ struct V3HeaderBase/BE, no_gaps {
     ///    bit (incompatible feature bit 1) is also set.
     ///
     /// Bits 2-63 are reserved (set to 0).
-    autoclear_features: u64[16],
+    autoclear_features: AtomicU64[16],
 
     /// Describes the width of a reference count block entry (width in bits: `refcount_bits = 1 <<
     /// refcount_order`).  For version 2 images, the order is always assumed to be 4 (i.e.
@@ -179,7 +179,7 @@ impl Default for V3HeaderBase {
         V3HeaderBase {
             incompatible_features: 0,
             compatible_features: 0,
-            autoclear_features: 0,
+            autoclear_features: AtomicU64::new(0),
             refcount_order: 4,
             header_length: (V2Header::ON_DISK_SIZE + V3HeaderBase::ON_DISK_SIZE) as u32,
         }
@@ -331,9 +331,7 @@ pub(super) struct Header {
 #[maybe_async]
 impl Header {
     /// Load the qcow2 header from disk.
-    ///
-    /// If `writable` is false, do not perform any modifications (e.g. clearing auto-clear bits).
-    pub async fn load<S: Storage>(image: &S, writable: bool) -> io::Result<Self> {
+    pub async fn load<S: Storage>(image: &S) -> io::Result<Self> {
         // TODO: More sanity checks.
         let mut header_buf = vec![0u8; V2Header::ON_DISK_SIZE];
         image.read(header_buf.as_mut_slice(), 0).await?;
@@ -526,13 +524,12 @@ impl Header {
         }
 
         let mut incompatible_features = v3header_base.incompatible_features;
-        let autoclear_features = v3header_base.autoclear_features;
 
         let external_data_file =
             incompatible_features & IncompatibleFeatures::ExternalDataFile as u64 != 0;
         incompatible_features &= !(IncompatibleFeatures::ExternalDataFile as u64);
 
-        let mut header = Header {
+        let header = Header {
             v2: header,
             v3: v3header_base,
             unknown_header_fields,
@@ -561,28 +558,18 @@ impl Header {
             )));
         }
 
-        // No need to clear autoclear features for read-only images
-        if autoclear_features != 0 && writable {
-            // Validate the tables before this header write can modify a rejected image.
-            L1Table::load(
-                image,
-                &header,
-                header.l1_table_offset().cluster(header.cluster_bits()),
-                header.l1_table_entries(),
-            )
-            .await?;
-            RefTable::load(
-                image,
-                &header,
-                header.reftable_offset().cluster(header.cluster_bits()),
-                header.reftable_entries(),
-            )
-            .await?;
-            header.v3.autoclear_features = 0;
-            header.write(image).await?;
-        }
-
         Ok(header)
+    }
+
+    /// Clear autoclear features only after writable-open validation succeeds.
+    pub async fn clear_autoclear<S: Storage>(&self, image: &S) -> io::Result<()> {
+        let _lock = self.publication_lock.lock().await;
+        if self.v3.autoclear_features.load(Ordering::Relaxed) != 0 {
+            image.settle_writes().await?;
+            image.write(&[0u8; 8][..], 88).await?;
+            self.v3.autoclear_features.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Write the qcow2 header to disk.
@@ -713,7 +700,7 @@ impl Header {
             v3: V3HeaderBase {
                 incompatible_features,
                 compatible_features: 0,
-                autoclear_features: 0,
+                autoclear_features: AtomicU64::new(0),
                 refcount_order,
                 header_length: 0, // will be set by `Self::write()`
             },
@@ -758,7 +745,10 @@ impl Header {
         check_field!(v2.snapshots_offset)?; // TODO: Should be mutable
         check_field!(v3.incompatible_features)?; // TODO: Should be mutable
         check_field!(v3.compatible_features)?; // TODO: Should be mutable
-        check_field!(v3.autoclear_features)?; // TODO: Should be mutable
+        self.v3.autoclear_features.store(
+            new_header.v3.autoclear_features.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         check_field!(v3.refcount_order)?;
         // header length is OK to ignore (as long as it’s valid)
 
@@ -1824,7 +1814,7 @@ pub(super) struct L2Table {
 #[derive(Debug)]
 pub(super) struct L2TableWriteGuard {
     /// Referenced L2 table.
-    table: Arc<L2Table>,
+    pub(super) table: Arc<L2Table>,
 
     /// Held write guard on that L2 table.
     lock: OwnedRwLockWriteGuard<()>,
@@ -3221,7 +3211,7 @@ mod tests {
         header.v2.crypt_method = 1;
         header.write(&storage).await?;
         let before = state.data.lock().clone();
-        let result = Header::load(&storage, true).await;
+        let result = Header::load(&storage).await;
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
         assert_eq!(*state.data.lock(), before);
         Ok(())
@@ -3254,7 +3244,7 @@ mod tests {
         for entries in [0, L1Table::MAX_ENTRIES as u32 + 1, 1] {
             header.v2.l1_size.store(entries, Ordering::Relaxed);
             header.write(&storage).await?;
-            let result = Header::load(&storage, false).await;
+            let result = Header::load(&storage).await;
             assert_eq!(result.is_ok(), entries == 1);
         }
         Ok(())
@@ -3312,31 +3302,6 @@ mod tests {
                 .await?;
         drop(writable);
         assert_eq!(&state.data.lock()[88..96], &[0; 8]);
-        Ok(())
-    }
-
-    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
-    async fn autoclear_after_validation() -> io::Result<()> {
-        let state = Arc::new(MemStorageState::default());
-        let storage = MemStorage::new(Arc::clone(&state), false);
-        let mut header = Header::new(16, 4, None, None, None);
-        for incompatible in [1u64 << 63, 0] {
-            header.v3.incompatible_features = incompatible;
-            header.v3.autoclear_features = 1 << 63;
-            header.write(&storage).await?;
-            let before = state.data.lock().clone();
-            let result = Header::load(&storage, false).await;
-            assert_eq!(result.is_ok(), incompatible == 0);
-            assert_eq!(*state.data.lock(), before);
-            let result = Header::load(&storage, true).await;
-            if incompatible != 0 {
-                assert!(result.is_err());
-                assert_eq!(*state.data.lock(), before);
-            } else {
-                result?;
-                assert_eq!(&state.data.lock()[88..96], &[0; 8]);
-            }
-        }
         Ok(())
     }
 }

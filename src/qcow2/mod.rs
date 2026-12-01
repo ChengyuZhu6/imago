@@ -112,7 +112,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         writable: bool,
         storage_open_options: StorageOpenOptions,
     ) -> io::Result<Self> {
-        let header = Arc::new(Header::load(&metadata, writable).await?);
+        let header = Arc::new(Header::load(&metadata).await?);
 
         let cb = header.cluster_bits();
         let l1_offset = header.l1_table_offset();
@@ -127,23 +127,10 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         let caches = Arc::new(MetadataCaches::new(&metadata, &header, 128, 32));
         let clusters_to_free = Arc::new(ClustersToFreeList::default());
 
-        let allocator = if writable {
-            let allocator = Allocator::new(
-                Arc::clone(&metadata),
-                Arc::clone(&header),
-                Arc::clone(&caches),
-                Arc::clone(&clusters_to_free),
-            )
-            .await?;
-            Some(Mutex::new(allocator))
-        } else {
-            None
-        };
-
-        Ok(Qcow2 {
+        let mut image = Qcow2 {
             metadata,
 
-            writable,
+            writable: false,
 
             storage_set: false,
             storage: None,
@@ -155,9 +142,13 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             l1_table: RwLock::new(l1_table),
 
             caches,
-            allocator,
+            allocator: None,
             clusters_to_free,
-        })
+        };
+        if writable {
+            image.enable_write().await?;
+        }
+        Ok(image)
     }
 
     /// Opens a qcow2 file.
@@ -176,6 +167,27 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         Self::do_open(metadata, writable, StorageOpenOptions::new()).await
     }
 
+    /// Enable writes after inspecting an image opened read-only.
+    ///
+    /// The metadata storage must already permit writes. Validation failures leave the image
+    /// read-only and preserve its header.
+    pub async fn enable_write(&mut self) -> io::Result<()> {
+        if !self.writable {
+            let allocator = Allocator::new(
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.header),
+                Arc::clone(&self.caches),
+                Arc::clone(&self.clusters_to_free),
+                &self.l1_table,
+            )
+            .await?;
+            self.header.clear_autoclear(self.metadata.as_ref()).await?;
+            self.allocator = Some(Mutex::new(allocator));
+            self.writable = true;
+        }
+        Ok(())
+    }
+
     /// Open a qcow2 file at the given path.
     ///
     /// Open the file as a storage object via [`Storage::open()`], with write access if specified,
@@ -192,158 +204,6 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         let storage_opts = StorageOpenOptions::new().write(writable).filename(path);
         let metadata = S::open(storage_opts).await?;
         Self::do_open(metadata, writable, StorageOpenOptions::new()).await
-    }
-
-    /// Validate persisted active metadata overlaps, ownership and COPIED flags.
-    ///
-    /// This read-only scan bypasses the image caches and never flushes dirty state.
-    /// It checks the bytes currently stored, not pending in-memory changes. Call `flush()`
-    /// first to include those changes, and do not run other I/O concurrently with the scan.
-    /// Inactive snapshot metadata and external data files are not checked.
-    pub async fn validate_active_metadata(&self) -> io::Result<()> {
-        let header = Header::load(self.metadata.as_ref(), false).await?;
-        if header.external_data_file() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let cb = header.cluster_bits();
-        let l1 = L1Table::load(
-            self.metadata.as_ref(),
-            &header,
-            header
-                .l1_table_offset()
-                .checked_cluster(cb)
-                .ok_or_else(|| invalid_data("Unaligned L1 table"))?,
-            header.l1_table_entries(),
-        )
-        .await?;
-        let reftable = RefTable::load(
-            self.metadata.as_ref(),
-            &header,
-            header
-                .reftable_offset()
-                .checked_cluster(cb)
-                .ok_or_else(|| invalid_data("Unaligned refcount table"))?,
-            header.reftable_entries(),
-        )
-        .await?;
-        let mut l2_clusters: Vec<_> = (0..l1.entries())
-            .filter_map(|index| l1.get(index).l2_offset())
-            .map(|offset| offset.cluster(cb))
-            .collect();
-        l2_clusters.sort_unstable();
-        l2_clusters.dedup();
-
-        let mut metadata = vec![(0, 1)];
-        for (offset, count) in [
-            (header.l1_table_offset(), l1.cluster_count()),
-            (header.reftable_offset(), header.reftable_clusters()),
-        ] {
-            if count.0 != 0 {
-                let start = offset.cluster(cb).0;
-                metadata.push((start, start + count.0));
-            }
-        }
-        metadata.extend(
-            (0..reftable.entries())
-                .filter_map(|index| reftable.get(index).refblock_offset())
-                .map(|offset| {
-                    let cluster = offset.cluster(cb).0;
-                    (cluster, cluster + 1)
-                }),
-        );
-        // ponytail: This explicit scan uses memory per referenced cluster; a streaming
-        // checker is the upgrade path if very large images make that cost significant.
-        let mut references: Vec<_> = metadata
-            .iter()
-            .flat_map(|&(start, end)| (start..end).map(|cluster| (HostCluster(cluster), None)))
-            .collect();
-        metadata.extend(l2_clusters.iter().map(|cluster| (cluster.0, cluster.0 + 1)));
-        metadata.sort_unstable();
-        if metadata.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(invalid_data("Active qcow2 metadata overlaps"));
-        }
-
-        for index in 0..l1.entries() {
-            let entry = l1.get(index);
-            let Some(offset) = entry.l2_offset() else {
-                if entry.is_copied() {
-                    return Err(invalid_data("Unallocated L2 table has COPIED bit set"));
-                }
-                continue;
-            };
-            let cluster = offset.cluster(cb);
-            references.push((cluster, Some(entry.is_copied())));
-            let l2 = L2Table::load(
-                self.metadata.as_ref(),
-                &header,
-                cluster,
-                header.l2_entries(),
-            )
-            .await?;
-            for index in 0..l2.entries() {
-                let entry = l2.get(index);
-                let Some((start, count)) = entry.allocation(cb, false) else {
-                    if entry.is_copied() {
-                        return Err(invalid_data("Unallocated data cluster has COPIED bit set"));
-                    }
-                    continue;
-                };
-                let end = start.0 + count.0;
-                let next = metadata.partition_point(|&(_, end)| end <= start.0);
-                if metadata.get(next).is_some_and(|&(start, _)| start < end) {
-                    return Err(invalid_data(format!(
-                        "QCOW2 data overlaps active metadata at host cluster {}",
-                        start.0,
-                    )));
-                }
-                let copied = (!entry.is_compressed()).then_some(entry.is_copied());
-                references.extend((start.0..end).map(|cluster| (HostCluster(cluster), copied)));
-            }
-        }
-
-        references.sort_unstable_by_key(|&(cluster, _)| cluster);
-        let mut refblock: Option<(usize, RefBlock)> = None;
-        for group in references.chunk_by(|left, right| left.0 == right.0) {
-            let cluster = group[0].0;
-            let (rt_index, rb_index) = cluster.rt_rb_indices(header.rb_bits());
-            if refblock
-                .as_ref()
-                .is_none_or(|(index, _)| *index != rt_index)
-            {
-                refblock = match reftable.get(rt_index).refblock_offset() {
-                    Some(offset) => Some((
-                        rt_index,
-                        RefBlock::load(
-                            self.metadata.as_ref(),
-                            &header,
-                            offset
-                                .checked_cluster(cb)
-                                .ok_or_else(|| invalid_data("Unaligned refcount block"))?,
-                        )
-                        .await?,
-                    )),
-                    None => None,
-                };
-            }
-            let refcount = refblock.as_ref().map_or(0, |(_, rb)| rb.get(rb_index));
-            let required = group.len() as u64;
-            if refcount < required {
-                return Err(invalid_data(format!(
-                    "QCOW2 cluster {} has refcount {refcount}, needs at least {required} active references",
-                    cluster.0,
-                )));
-            }
-            if group
-                .iter()
-                .any(|&(_, copied)| copied.is_some_and(|copied| copied != (refcount == 1)))
-            {
-                return Err(invalid_data(format!(
-                    "QCOW2 cluster {} has inconsistent COPIED bit for refcount {refcount}",
-                    cluster.0,
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Does this qcow2 image require an external data file?
@@ -855,18 +715,8 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         // the time being, all we need to reload are things that are mutable at runtime anyway
         // (because the source instance would not have been able to change other things), so just
         // reload the L1 and refcount table positions.
-        let new_header = Header::load(self.metadata.as_ref(), false).await?;
+        let new_header = Header::load(self.metadata.as_ref()).await?;
         self.header.update(&new_header)?;
-
-        if let Some(allocator) = self.allocator.as_ref() {
-            *allocator.lock().await = Allocator::new(
-                Arc::clone(&self.metadata),
-                Arc::clone(&self.header),
-                Arc::clone(&self.caches),
-                Arc::clone(&self.clusters_to_free),
-            )
-            .await?;
-        }
 
         // Alignment checked in `load()`
         let l1_cluster = self
@@ -881,6 +731,17 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
             self.header.l1_table_entries(),
         )
         .await?;
+
+        if let Some(allocator) = self.allocator.as_ref() {
+            *allocator.lock().await = Allocator::new(
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.header),
+                Arc::clone(&self.caches),
+                Arc::clone(&self.clusters_to_free),
+                &self.l1_table,
+            )
+            .await?;
+        }
 
         Ok(())
     }

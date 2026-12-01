@@ -99,6 +99,7 @@ async fn metadata_dependencies_survive_reordered_host_writeback() -> io::Result<
             Arc::clone(&image.header),
             Arc::clone(&image.caches),
             Arc::clone(&image.clusters_to_free),
+            &image.l1_table,
         )
         .await?,
     ));
