@@ -6,6 +6,7 @@
 use super::*;
 use crate::sync_primitives::MutexGuard;
 use parking_lot::Mutex as SyncMutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use tracing::{event, warn, Level};
 
@@ -285,7 +286,9 @@ impl<S: Storage> Allocator<S> {
         header: Arc<Header>,
         caches: Arc<MetadataCaches<S>>,
         clusters_to_free: Arc<ClustersToFreeList>,
+        l1: &RwLock<L1Table>,
     ) -> io::Result<Self> {
+        let l1 = l1.read().await;
         let cb = header.cluster_bits();
         let rt_offset = header.reftable_offset();
         let rt_cluster = rt_offset
@@ -300,14 +303,125 @@ impl<S: Storage> Allocator<S> {
         )
         .await?;
 
-        Ok(Allocator {
+        let mut metadata_clusters = BTreeSet::new();
+        for (start, count) in [
+            (HostCluster(0), ClusterCount(1)),
+            (l1.get_cluster().unwrap(), l1.cluster_count()),
+            (rt_cluster, reftable.cluster_count()),
+        ] {
+            for cluster in start.0..start.0 + count.0 {
+                if !metadata_clusters.insert(cluster) {
+                    return Err(invalid_data("QCOW2 metadata overlaps"));
+                }
+            }
+        }
+        for index in 0..reftable.entries() {
+            if let Some(offset) = reftable.get(index).refblock_offset() {
+                if !metadata_clusters.insert(offset.cluster(cb).0) {
+                    return Err(invalid_data("QCOW2 refcount block overlaps metadata"));
+                }
+            }
+        }
+        let mut l2_clusters = BTreeMap::new();
+        for index in 0..l1.entries() {
+            let entry = l1.get(index);
+            if let Some(offset) = entry.l2_offset() {
+                let cluster = offset.cluster(cb).0;
+                if metadata_clusters.contains(&cluster) {
+                    return Err(invalid_data("QCOW2 L2 table overlaps metadata"));
+                }
+                let (references, copied) = l2_clusters.entry(cluster).or_insert((0u64, false));
+                *references += 1;
+                *copied |= entry.is_copied();
+            } else if entry.is_copied() {
+                return Err(invalid_data("Unallocated L2 table has COPIED bit set"));
+            }
+        }
+        metadata_clusters.extend(l2_clusters.keys());
+        let allocator = Allocator {
             file: image,
             reftable,
             first_free_cluster: HostCluster(0),
             header,
             caches,
             clusters_to_free,
-        })
+        };
+        for &cluster in &metadata_clusters {
+            allocator
+                .check_refcount(HostCluster(cluster), ClusterCount(1), false, 1)
+                .await?;
+        }
+        let mut data_references = BTreeMap::new();
+        for (cluster, (references, copied)) in l2_clusters {
+            if copied && references != 1 {
+                return Err(invalid_data("Shared QCOW2 L2 table has COPIED bit set"));
+            }
+            allocator
+                .check_refcount(HostCluster(cluster), ClusterCount(1), copied, references)
+                .await?;
+            if !allocator.header.external_data_file() {
+                let l2 = L2Table::load(
+                    allocator.file.as_ref(),
+                    &allocator.header,
+                    HostCluster(cluster),
+                    allocator.header.l2_entries(),
+                )
+                .await?;
+                for index in 0..l2.entries() {
+                    let entry = l2.get(index);
+                    if let Some((start, count)) = entry.allocation(cb, false) {
+                        if metadata_clusters
+                            .range(start.0..start.0 + count.0)
+                            .next()
+                            .is_some()
+                        {
+                            return Err(invalid_data("QCOW2 data overlaps metadata"));
+                        }
+                        for cluster in start.0..start.0 + count.0 {
+                            let (required, copied) =
+                                data_references.entry(cluster).or_insert((0u64, false));
+                            *required += references;
+                            *copied |= !entry.is_compressed() && entry.is_copied();
+                        }
+                    } else if entry.is_copied() {
+                        return Err(invalid_data("Unallocated data cluster has COPIED bit set"));
+                    }
+                }
+            }
+        }
+        for (cluster, (references, copied)) in data_references {
+            allocator
+                .check_refcount(HostCluster(cluster), ClusterCount(1), copied, references)
+                .await?;
+        }
+        Ok(allocator)
+    }
+
+    /// Validate active ownership and exclusive COPIED claims against the refblock cache.
+    async fn check_refcount(
+        &self,
+        start: HostCluster,
+        count: ClusterCount,
+        copied: bool,
+        references: u64,
+    ) -> io::Result<()> {
+        for cluster in start.0..start.0 + count.0 {
+            let (rt_index, rb_index) = HostCluster(cluster).rt_rb_indices(self.header.rb_bits());
+            let Some(offset) = self.reftable.get(rt_index).refblock_offset() else {
+                return Err(invalid_data(
+                    "Referenced QCOW2 cluster has no refcount block",
+                ));
+            };
+            let rb = self
+                .caches
+                .rb_get_or_insert(offset.cluster(self.header.cluster_bits()))
+                .await?;
+            let refcount = rb.get(rb_index);
+            if refcount < references || (copied && refcount != 1) {
+                return Err(invalid_data("Invalid QCOW2 refcount or COPIED bit"));
+            }
+        }
+        Ok(())
     }
 
     /// Free all clusters in `self.clusters_to_free` (i.e. decrement their refcount).
@@ -415,7 +529,7 @@ impl<S: Storage> Allocator<S> {
     ) -> io::Result<PendingClusters> {
         let mut index = self.first_free_cluster;
         loop {
-            if end_cluster == Some(index) {
+            if end_cluster.is_some_and(|end| index >= end) {
                 return Err(io::Error::other("Maximum cluster index reached"));
             }
 
@@ -486,7 +600,8 @@ impl<S: Storage> Allocator<S> {
                 // Already allocated, or some real error occurred; free everything allocated so far.
                 // Do not go through `self.clusters_to_free`: As described above, the freed range
                 // must be available for allocation immediately, so that retrying converges.
-                self.free_clusters(start_index, index - start_index, false).await;
+                self.free_clusters(start_index, index - start_index, false)
+                    .await;
                 return result.map(|_| index - start_index);
             }
 
@@ -502,6 +617,9 @@ impl<S: Storage> Allocator<S> {
     /// Return `Ok(true)` if allocation was successful, or `Ok(false)` if the cluster was already
     /// allocated before.
     async fn allocate_cluster_at(&mut self, index: HostCluster) -> io::Result<bool> {
+        if index.offset(self.header.cluster_bits()) > MAX_OFFSET {
+            return Err(io::Error::other("Cannot grow qcow2 file any further"));
+        }
         let rb_bits = self.header.rb_bits();
         let (rt_index, rb_index) = index.rt_rb_indices(rb_bits);
 
