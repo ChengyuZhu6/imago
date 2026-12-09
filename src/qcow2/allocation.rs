@@ -1079,4 +1079,53 @@ mod tests {
         assert_eq!(*state.data.lock(), before);
         Ok(())
     }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn interrupted_refcount_publication_can_be_retried() -> io::Result<()> {
+        use crate::test::mem_storage::{create_image, poll_once, MemStorage, MemStorageState};
+        use std::sync::atomic::Ordering;
+        for cancelled in [false, true] {
+            for grow_table in [false, true] {
+                let state = Arc::new(MemStorageState::default());
+                let qcow2 = create_image(&state, 65536).await;
+                {
+                    let mut allocator = qcow2.allocator().await?;
+                    let index = if grow_table {
+                        allocator.reftable.entries()
+                    } else {
+                        1
+                    };
+                    let target = if grow_table {
+                        0
+                    } else {
+                        allocator.reftable.get_offset().unwrap().0
+                    };
+                    if cancelled {
+                        *state.hold_range.lock() = Some(target..target + 1);
+                        state.hold_writes.store(true, Ordering::Relaxed);
+                        let mut allocation = Box::pin(allocator.ensure_rb(index));
+                        assert!(poll_once(allocation.as_mut()).is_pending());
+                        assert_eq!(state.held.lock().len(), 1);
+                        drop(allocation);
+                        state.hold_writes.store(false, Ordering::Relaxed);
+                    } else {
+                        *state.fail_write_offset.lock() = Some(target);
+                        assert!(allocator.ensure_rb(index).await.is_err());
+                    }
+                    allocator.ensure_rb(index).await?;
+                }
+                qcow2.flush().await?;
+                qcow2.sync().await?;
+                assert!(state.held.lock().is_empty());
+                let reopened =
+                    Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                        .write(true)
+                        .open(crate::DenyImplicitOpenGate::default())
+                        .await?;
+                drop(reopened);
+            }
+        }
+        Ok(())
+    }
 }
