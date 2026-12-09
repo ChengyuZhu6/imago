@@ -108,7 +108,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         writable: bool,
         storage_open_options: StorageOpenOptions,
     ) -> io::Result<Self> {
-        let header = Arc::new(Header::load(&metadata, writable).await?);
+        let header = Arc::new(Header::load(&metadata).await?);
 
         let cb = header.cluster_bits();
         let l1_offset = header.l1_table_offset();
@@ -123,23 +123,10 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         let caches = Arc::new(MetadataCaches::new(&metadata, &header, 128, 32));
         let clusters_to_free = Arc::new(ClustersToFreeList::default());
 
-        let allocator = if writable {
-            let allocator = Allocator::new(
-                Arc::clone(&metadata),
-                Arc::clone(&header),
-                Arc::clone(&caches),
-                Arc::clone(&clusters_to_free),
-            )
-            .await?;
-            Some(Mutex::new(allocator))
-        } else {
-            None
-        };
-
-        Ok(Qcow2 {
+        let mut image = Qcow2 {
             metadata,
 
-            writable,
+            writable: false,
 
             storage_set: false,
             storage: None,
@@ -151,9 +138,13 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             l1_table: RwLock::new(l1_table),
 
             caches,
-            allocator,
+            allocator: None,
             clusters_to_free,
-        })
+        };
+        if writable {
+            image.enable_write().await?;
+        }
+        Ok(image)
     }
 
     /// Opens a qcow2 file.
@@ -169,7 +160,12 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
     /// If you want to use the implicit references given in the image header, use
     /// [`Qcow2::open_implicit_dependencies()`].
     pub async fn open_image(metadata: S, writable: bool) -> io::Result<Self> {
-        Self::do_open(metadata, writable, StorageOpenOptions::new()).await
+        Self::do_open(
+            metadata,
+            writable,
+            StorageOpenOptions::new().write(writable),
+        )
+        .await
     }
 
     /// Enable writes after inspecting an image opened read-only.
@@ -185,6 +181,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
                 Arc::clone(&self.clusters_to_free),
             )
             .await?;
+            self.header.clear_autoclear(self.metadata.as_ref()).await?;
             self.allocator = Some(Mutex::new(allocator));
             self.writable = true;
         }
@@ -205,8 +202,8 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
     /// [`Qcow2::open_implicit_dependencies()`].
     pub async fn open_path<P: AsRef<Path>>(path: P, writable: bool) -> io::Result<Self> {
         let storage_opts = StorageOpenOptions::new().write(writable).filename(path);
-        let metadata = S::open(storage_opts).await?;
-        Self::do_open(metadata, writable, StorageOpenOptions::new()).await
+        let metadata = S::open(storage_opts.clone()).await?;
+        Self::do_open(metadata, writable, storage_opts).await
     }
 
     /// Does this qcow2 image require an external data file?
@@ -285,11 +282,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             .resolve_relative_path(filename)
             .err_context(|| format!("Cannot resolve external data file name {filename}"))?;
 
-        let opts = self
-            .storage_open_options
-            .clone()
-            .write(true)
-            .filename(absolute.clone());
+        let opts = self.storage_open_options.clone().filename(absolute.clone());
 
         let file = gate
             .open_storage(opts)
@@ -707,18 +700,8 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         // the time being, all we need to reload are things that are mutable at runtime anyway
         // (because the source instance would not have been able to change other things), so just
         // reload the L1 and refcount table positions.
-        let new_header = Header::load(self.metadata.as_ref(), false).await?;
+        let new_header = Header::load(self.metadata.as_ref()).await?;
         self.header.update(&new_header)?;
-
-        if let Some(allocator) = self.allocator.as_ref() {
-            *allocator.lock().await = Allocator::new(
-                Arc::clone(&self.metadata),
-                Arc::clone(&self.header),
-                Arc::clone(&self.caches),
-                Arc::clone(&self.clusters_to_free),
-            )
-            .await?;
-        }
 
         // Alignment checked in `load()`
         let l1_cluster = self
@@ -733,6 +716,16 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
             self.header.l1_table_entries(),
         )
         .await?;
+
+        if let Some(allocator) = self.allocator.as_ref() {
+            *allocator.lock().await = Allocator::new(
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.header),
+                Arc::clone(&self.caches),
+                Arc::clone(&self.clusters_to_free),
+            )
+            .await?;
+        }
 
         Ok(())
     }

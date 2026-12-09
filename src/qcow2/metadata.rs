@@ -161,7 +161,7 @@ struct V3HeaderBase/BE, no_gaps {
     ///    bit (incompatible feature bit 1) is also set.
     ///
     /// Bits 2-63 are reserved (set to 0).
-    autoclear_features: u64[16],
+    autoclear_features: AtomicU64[16],
 
     /// Describes the width of a reference count block entry (width in bits: `refcount_bits = 1 <<
     /// refcount_order`).  For version 2 images, the order is always assumed to be 4 (i.e.
@@ -179,7 +179,7 @@ impl Default for V3HeaderBase {
         V3HeaderBase {
             incompatible_features: 0,
             compatible_features: 0,
-            autoclear_features: 0,
+            autoclear_features: AtomicU64::new(0),
             refcount_order: 4,
             header_length: (V2Header::ON_DISK_SIZE + V3HeaderBase::ON_DISK_SIZE) as u32,
         }
@@ -331,9 +331,7 @@ pub(super) struct Header {
 #[maybe_async]
 impl Header {
     /// Load the qcow2 header from disk.
-    ///
-    /// If `writable` is false, do not perform any modifications (e.g. clearing auto-clear bits).
-    pub async fn load<S: Storage>(image: &S, writable: bool) -> io::Result<Self> {
+    pub async fn load<S: Storage>(image: &S) -> io::Result<Self> {
         // TODO: More sanity checks.
         let mut header_buf = vec![0u8; V2Header::ON_DISK_SIZE];
         image.read(header_buf.as_mut_slice(), 0).await?;
@@ -526,13 +524,12 @@ impl Header {
         }
 
         let mut incompatible_features = v3header_base.incompatible_features;
-        let autoclear_features = v3header_base.autoclear_features;
 
         let external_data_file =
             incompatible_features & IncompatibleFeatures::ExternalDataFile as u64 != 0;
         incompatible_features &= !(IncompatibleFeatures::ExternalDataFile as u64);
 
-        let mut header = Header {
+        let header = Header {
             v2: header,
             v3: v3header_base,
             unknown_header_fields,
@@ -561,13 +558,18 @@ impl Header {
             )));
         }
 
-        // No need to clear autoclear features for read-only images
-        if autoclear_features != 0 && writable {
-            header.v3.autoclear_features = 0;
-            header.write(image).await?;
-        }
-
         Ok(header)
+    }
+
+    /// Clear autoclear features only after writable-open validation succeeds.
+    pub async fn clear_autoclear<S: Storage>(&self, image: &S) -> io::Result<()> {
+        let _lock = self.publication_lock.lock().await;
+        if self.v3.autoclear_features.load(Ordering::Relaxed) != 0 {
+            image.settle_writes().await?;
+            image.write(&[0u8; 8][..], 88).await?;
+            self.v3.autoclear_features.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Write the qcow2 header to disk.
@@ -698,7 +700,7 @@ impl Header {
             v3: V3HeaderBase {
                 incompatible_features,
                 compatible_features: 0,
-                autoclear_features: 0,
+                autoclear_features: AtomicU64::new(0),
                 refcount_order,
                 header_length: 0, // will be set by `Self::write()`
             },
@@ -743,7 +745,10 @@ impl Header {
         check_field!(v2.snapshots_offset)?; // TODO: Should be mutable
         check_field!(v3.incompatible_features)?; // TODO: Should be mutable
         check_field!(v3.compatible_features)?; // TODO: Should be mutable
-        check_field!(v3.autoclear_features)?; // TODO: Should be mutable
+        self.v3.autoclear_features.store(
+            new_header.v3.autoclear_features.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         check_field!(v3.refcount_order)?;
         // header length is OK to ignore (as long as it’s valid)
 
@@ -1522,7 +1527,7 @@ impl L2Entry {
     /// references.
     ///
     /// `external_data_file` must be true when using an external data file.
-    fn allocation(
+    pub(super) fn allocation(
         &self,
         cluster_bits: u32,
         external_data_file: bool,
