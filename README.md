@@ -95,3 +95,26 @@ In sync mode, `FormatAccess` implements `Drop` and flushes automatically.
 - `vm-memory`: Provide conversion functions `IoVector::from_volatile_slice` and
   `IoVectorMut::from_volatile_slice` to convert the vm-memory crate’s `[VolatileSlice]` arrays into
   imago’s native I/O vectors.
+
+# Interrupted QCOW2 metadata writes
+
+Dropped storage writes may still finish later. Metadata retries settle outstanding
+writes before publishing a newer snapshot; storage backends must implement
+`settle_writes()` when their cancelled I/O can complete asynchronously.
+
+An interrupted header update retains the new in-memory size or table and is retried
+by `flush()`. The old table can leak rather than becoming reusable while it may
+still be referenced on disk. An error from resize therefore does not imply that
+the old size was restored. Finish outstanding I/O and flush before reopening the
+image. No on-disk corruption flag or permanent in-memory failure state is added.
+
+Physical discard of released QCOW2 data clusters is disabled by default. Enable
+`Qcow2::set_discard_passthrough(true)` to reclaim host storage at the cost of
+additional I/O. Completed discard errors are advisory and are not retried.
+Cancelled discards can leak space because clusters stay owned while discarded
+I/O may still complete. Shared clusters are never physically discarded. QCOW2
+v2 zero-discard keeps its existing unsupported behavior.
+
+Payload synchronization is limited to COW that preserves existing or implicit
+cluster bytes before publishing a replacement mapping. Full-cluster overwrites
+and writes to already allocated clusters do not add a payload barrier.
