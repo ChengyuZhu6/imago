@@ -1236,4 +1236,77 @@ mod tests {
         image.flush().await?;
         Ok(())
     }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn exclusive_allocations_are_reused_after_reopen() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let image = FormatAccess::new(create_image(&state, 32768, 16).await);
+        image.write(&[0x5a; 1024][..], 0).await?;
+        image.flush().await?;
+        drop(image);
+        let l1 = state.read_u64(40);
+        let old_l2 = state.read_u64(l1) & !(1 << 63);
+        let untouched = state.read_u64(old_l2 + 8);
+        let size = state.data.lock().len();
+        for _ in 0..3 {
+            let image = FormatAccess::new(
+                Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true)
+                    .await?,
+            );
+            image.write(&[0x77; 512][..], 0).await?;
+            image.flush().await?;
+            assert_eq!(state.data.lock().len(), size);
+            assert_eq!(state.read_u64(state.read_u64(40)) & !(1 << 63), old_l2);
+            assert_eq!(state.read_u64(old_l2 + 8), untouched);
+            let mut data = [0; 1024];
+            image.read(&mut data[..], 0).await?;
+            assert_eq!(&data[..512], &[0x77; 512]);
+            assert_eq!(&data[512..], &[0x5a; 512]);
+        }
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn truncated_tables_and_mapped_data_read_as_zeroes() -> io::Result<()> {
+        for mapped in [false, true] {
+            let state = Arc::new(MemStorageState::default());
+            let image = FormatAccess::new(create_image(&state, 32768, 16).await);
+            if mapped {
+                image.write(&[0x5a; 512][..], 0).await?;
+            }
+            image.flush().await?;
+            let offset = if mapped {
+                let (crate::Mapping::Raw { offset, .. }, _) = image.get_mapping(0, 512).await?
+                else {
+                    panic!("Expected data mapping");
+                };
+                offset
+            } else {
+                state.read_u64(40)
+            };
+            drop(image);
+            state.data.lock().truncate(offset as usize);
+            let truncated = state.data.lock().clone();
+            for writable in [false, true] {
+                state.data.lock().clone_from(&truncated);
+                let image = FormatAccess::new(
+                    Qcow2::<MemStorage>::open_image(
+                        MemStorage::new(Arc::clone(&state), false),
+                        writable,
+                    )
+                    .await?,
+                );
+                let mut data = [0x5a; 512];
+                image.read(&mut data[..], 0).await?;
+                assert_eq!(data, [0; 512]);
+                if writable {
+                    image.write(&[0x77; 512][..], 0).await?;
+                    image.flush().await?;
+                    image.read(&mut data[..], 0).await?;
+                    assert_eq!(data, [0x77; 512]);
+                }
+            }
+        }
+        Ok(())
+    }
 }
