@@ -338,6 +338,10 @@ impl Header {
             return Err(invalid_data("Not a qcow2 file"));
         }
 
+        if header.crypt_method != 0 {
+            return Err(invalid_data("Encrypted qcow2 images are not supported"));
+        }
+
         let v3header_base = if header.version == 2 {
             V3HeaderBase::default()
         } else if header.version == 3 {
