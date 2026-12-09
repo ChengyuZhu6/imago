@@ -138,7 +138,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> FormatDriverBuilder<S>
         let storage_opts = self.base.make_storage_opts();
         let metadata = self.base.open_image(&mut gate).await?;
 
-        let mut qcow2 = Qcow2::<S, F>::do_open(metadata, writable, storage_opts.clone()).await?;
+        let mut qcow2 = Qcow2::<S, F>::do_open(metadata, false, storage_opts.clone()).await?;
 
         if let Some(backing) = self.backing {
             let backing = match backing {
@@ -167,6 +167,9 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> FormatDriverBuilder<S>
         }
 
         qcow2.open_implicit_dependencies_gated(gate).await?;
+        if writable {
+            qcow2.enable_write().await?;
+        }
 
         Ok(qcow2)
     }
