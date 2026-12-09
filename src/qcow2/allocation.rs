@@ -270,7 +270,9 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         }
 
         if let Ok(mut allocator) = self.allocator().await {
-            allocator.process_clusters_to_free().await;
+            allocator
+                .process_clusters_to_free(self.discard_passthrough)
+                .await;
         }
     }
 }
@@ -315,7 +317,7 @@ impl<S: Storage> Allocator<S> {
     ///
     /// Best-effort operation.  On error, the given clusters may be leaked, but no errors are ever
     /// returned (because there is no good way to handle such errors anyway).
-    async fn process_clusters_to_free(&mut self) {
+    async fn process_clusters_to_free(&mut self, discard: bool) {
         let (metadata_clusters, mut data_clusters): (Vec<_>, Vec<_>) = self
             .clusters_to_free
             .take()
@@ -355,7 +357,8 @@ impl<S: Storage> Allocator<S> {
             }
         }
         for entry in metadata_clusters {
-            self.free_clusters(entry.first_cluster, entry.count).await;
+            self.free_clusters(entry.first_cluster, entry.count, false)
+                .await;
         }
 
         if data_clusters.is_empty() {
@@ -368,8 +371,20 @@ impl<S: Storage> Allocator<S> {
             return;
         }
 
+        if discard {
+            // A host discard must never erase bytes still reachable through durable mappings.
+            let persist = match self.caches.flush_l2().await {
+                Ok(()) => self.file.sync().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = persist {
+                warn!("Leaking clusters; cannot persist removed mappings: {err}");
+                return;
+            }
+        }
         for entry in data_clusters {
-            self.free_clusters(entry.first_cluster, entry.count).await;
+            self.free_clusters(entry.first_cluster, entry.count, discard)
+                .await;
         }
     }
 
@@ -471,7 +486,7 @@ impl<S: Storage> Allocator<S> {
                 // Already allocated, or some real error occurred; free everything allocated so far.
                 // Do not go through `self.clusters_to_free`: As described above, the freed range
                 // must be available for allocation immediately, so that retrying converges.
-                self.free_clusters(start_index, index - start_index).await;
+                self.free_clusters(start_index, index - start_index, false).await;
                 return result.map(|_| index - start_index);
             }
 
@@ -730,7 +745,7 @@ impl<S: Storage> Allocator<S> {
     ///
     /// Best-effort operation.  On error, the given clusters may be leaked, but no errors are ever
     /// returned (because there is no good way to handle such errors anyway).
-    async fn free_clusters(&mut self, start: HostCluster, mut count: ClusterCount) {
+    async fn free_clusters(&mut self, start: HostCluster, mut count: ClusterCount, discard: bool) {
         if count.0 == 0 {
             return;
         }
@@ -747,11 +762,36 @@ impl<S: Storage> Allocator<S> {
             let in_rb_count = cmp::min((rb_entries - rb_index) as u64, count.0) as usize;
 
             match self.get_rb(rt_index).await {
-                Ok(Some(rb)) => {
-                    let mut rb = rb.lock_write().await;
-                    for i in rb_index..(rb_index + in_rb_count) {
-                        if let Err(err) = rb.decrement(i) {
-                            event!(Level::WARN, "Failed to free cluster: {err}");
+                Ok(Some(refblock)) => {
+                    let mut rb = refblock.lock_write().await;
+                    let end = rb_index + in_rb_count;
+                    let mut i = rb_index;
+                    while i < end {
+                        if discard && refblock.get(i) == 1 {
+                            let first = i;
+                            while i < end && refblock.get(i) == 1 {
+                                i += 1;
+                            }
+                            let offset = HostCluster::from_ref_indices(rt_index, first, rb_bits)
+                                .offset(self.header.cluster_bits());
+                            let length = ClusterCount((i - first) as u64)
+                                .byte_size(self.header.cluster_bits());
+                            // ponytail: Discard holds the allocator lock, serializing allocations.
+                            // Use separate in-flight ownership if discard latency needs isolation.
+                            // Release the refblock lock so concurrent cache flushes can finish.
+                            drop(rb);
+                            if let Err(err) = self.file.discard(offset.0, length).await {
+                                warn!("Cannot reclaim data cluster at {offset:?}: {err}");
+                            }
+                            rb = refblock.lock_write().await;
+                            for index in first..i {
+                                rb.decrement(index).unwrap();
+                            }
+                        } else {
+                            if let Err(err) = rb.decrement(i) {
+                                event!(Level::WARN, "Failed to free cluster: {err}");
+                            }
+                            i += 1;
                         }
                     }
                 }
