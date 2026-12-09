@@ -395,6 +395,17 @@ impl Header {
             .checked_cluster(header.cluster_bits)
             .ok_or_else(|| invalid_data(format!("Unaligned L1 table: {l1_offset}")))?;
 
+        let entries = header.l1_size.load(Ordering::Relaxed) as u64;
+        let required = header
+            .size
+            .load(Ordering::Relaxed)
+            .div_ceil(1u64 << (2 * header.cluster_bits - 3));
+        if entries > L1Table::MAX_ENTRIES as u64 || entries < required {
+            return Err(invalid_data(
+                "L1 table size does not cover the virtual disk",
+            ));
+        }
+
         let rt_offset = HostOffset(header.refcount_table_offset.load(Ordering::Relaxed));
         rt_offset
             .checked_cluster(header.cluster_bits)
