@@ -2477,6 +2477,7 @@ impl RefBlock {
 
     /// Write a refcount block to disk.
     pub async fn write<S: Storage>(&self, image: &S) -> io::Result<()> {
+        image.settle_writes().await?;
         let offset = self
             .get_offset()
             .ok_or_else(|| io::Error::other("Cannot write qcow2 refcount block, no offset set"))?;
