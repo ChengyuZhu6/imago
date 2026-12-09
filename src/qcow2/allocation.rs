@@ -1064,4 +1064,19 @@ mod tests {
             "reftable should be placed after refblock B"
         );
     }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn allocation_beyond_maximum_offset_fails_before_mutation() -> io::Result<()> {
+        use crate::test::mem_storage::{create_image, MemStorageState};
+
+        let state = Arc::new(MemStorageState::default());
+        let image = create_image(&state, 65536).await;
+        image.flush().await?;
+        let before = state.data.lock().clone();
+        let index = MAX_OFFSET.cluster(image.header.cluster_bits()) + ClusterCount(1);
+        let result = image.allocator().await?.allocate_cluster_at(index).await;
+        assert!(result.is_err());
+        assert_eq!(*state.data.lock(), before);
+        Ok(())
+    }
 }
