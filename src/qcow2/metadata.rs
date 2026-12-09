@@ -536,12 +536,6 @@ impl Header {
             external_data_file,
         };
 
-        // No need to clear autoclear features for read-only images
-        if autoclear_features != 0 && writable {
-            header.v3.autoclear_features = 0;
-            header.write(image).await?;
-        }
-
         if incompatible_features != 0 {
             let feats = (0..64)
                 .filter(|bit| header.v3.incompatible_features & (1u64 << bit) != 0)
@@ -558,6 +552,12 @@ impl Header {
                 "Unrecognized incompatible feature(s) {}",
                 feats.join(", ")
             )));
+        }
+
+        // No need to clear autoclear features for read-only images
+        if autoclear_features != 0 && writable {
+            header.v3.autoclear_features = 0;
+            header.write(image).await?;
         }
 
         Ok(header)
