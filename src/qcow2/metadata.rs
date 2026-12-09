@@ -3203,4 +3203,106 @@ mod tests {
             .count();
         assert_eq!(clobbered, 0, "bytes after the L1 table were overwritten");
     }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn reject_encrypted_header() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let storage = MemStorage::new(Arc::clone(&state), false);
+        let mut header = Header::new(16, 4, None, None, None);
+        header.v2.crypt_method = 1;
+        header.write(&storage).await?;
+        let before = state.data.lock().clone();
+        let result = Header::load(&storage).await;
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(*state.data.lock(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn ignore_partial_feature_name_entry() {
+        for tail in 1..48 {
+            let mut data = vec![0; 48 + tail];
+            data[0] = FeatureType::Incompatible as u8;
+            data[1] = 63;
+            data[2..6].copy_from_slice(b"test");
+            let Some(HeaderExtension::FeatureNameTable(names)) =
+                HeaderExtension::deserialize(HeaderExtensionType::FeatureNameTable as u32, data)
+                    .unwrap()
+            else {
+                panic!("expected names");
+            };
+            assert_eq!(names.get(&(FeatureType::Incompatible, 63)).unwrap(), "test");
+            assert_eq!(names.len(), 1);
+        }
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn validate_l1_geometry() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let storage = MemStorage::new(Arc::clone(&state), false);
+        let mut header = Header::new(16, 4, None, None, None);
+        header.set_size(1);
+        for entries in [0, L1Table::MAX_ENTRIES as u32 + 1, 1] {
+            header.v2.l1_size.store(entries, Ordering::Relaxed);
+            header.write(&storage).await?;
+            let result = Header::load(&storage).await;
+            assert_eq!(result.is_ok(), entries == 1);
+        }
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn rejected_open_preserves_autoclear() -> io::Result<()> {
+        use crate::format::drivers::FormatDriverInstance;
+        use crate::qcow2::Qcow2;
+        use crate::test::mem_storage::create_image;
+        use crate::FormatDriverBuilder;
+
+        let state = Arc::new(MemStorageState::default());
+        let image = create_image(&state, 1024).await;
+        image.flush().await?;
+        drop(image);
+        let l1 = state.read_u64(40) as usize;
+        let reftable = state.read_u64(48) as usize;
+        state.data.lock()[88..96].copy_from_slice(&(1u64 << 63).to_be_bytes());
+        let clean = state.data.lock().clone();
+
+        for (offset, value) in [(40, 1u64 << 56), (48, 1 << 56), (l1, 2), (reftable, 1)] {
+            let mut malformed = clean.clone();
+            malformed[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+            for builder in [false, true] {
+                state.data.lock().clone_from(&malformed);
+                let storage = MemStorage::new(Arc::clone(&state), false);
+                let result = if builder {
+                    Qcow2::<MemStorage>::builder(storage)
+                        .write(true)
+                        .open(crate::DenyImplicitOpenGate::default())
+                        .await
+                } else {
+                    Qcow2::<MemStorage>::open_image(storage, true).await
+                };
+                let error = result.err().unwrap_or_else(|| {
+                    panic!("Accepted invalid table at offset {offset} using builder={builder}")
+                });
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(
+                    *state.data.lock() == malformed,
+                    "Rejected open modified the image at invalid table offset {offset}"
+                );
+            }
+        }
+
+        state.data.lock().clone_from(&clean);
+        let readonly =
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), false)
+                .await?;
+        drop(readonly);
+        assert_eq!(*state.data.lock(), clean);
+        let writable =
+            Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true)
+                .await?;
+        drop(writable);
+        assert_eq!(&state.data.lock()[88..96], &[0; 8]);
+        Ok(())
+    }
 }
