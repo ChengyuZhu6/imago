@@ -1021,7 +1021,7 @@ impl HeaderExtension {
                 }
                 HeaderExtensionType::FeatureNameTable => {
                     let mut feats = HashMap::new();
-                    for feat in data.chunks(48) {
+                    for feat in data.as_chunks::<48>().0 {
                         let feat_type: FeatureType = match feat[0].try_into() {
                             Ok(ft) => ft,
                             Err(_) => continue, // skip unrecognized entries
