@@ -331,6 +331,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         let l2_allocation = self.allocate_meta_cluster().await?;
         l2_table.set_cluster(l2_allocation.cluster());
         l2_table.write(self.metadata.as_ref()).await?;
+        self.caches.flush_rb().await?;
 
         l1_locked.enter_l2_table(l1_index, &l2_table, Some(l2_allocation))?;
         l1_locked
@@ -366,20 +367,26 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         new_l1.set_cluster(l1_allocation.cluster());
         new_l1.write(self.metadata.as_ref()).await?;
 
+        self.caches.flush_rb().await?;
+        let _header_lock = self.header.publication_lock.lock().await;
         self.header.set_l1_table(&new_l1, Some(l1_allocation))?;
+        // Install the owned table before awaiting publication. On cancellation, subsequent
+        // writes use this same table and flush can republish it; the old table is leaked.
+        let mut old_l1 = std::mem::replace(&mut *l1_locked, new_l1);
+        self.metadata.flush().await?;
+        self.metadata.sync().await?;
         self.header
             .write_l1_table_pointer(self.metadata.as_ref())
             .await?;
 
-        if let Some(old_l1_cluster) = l1_locked.get_cluster() {
-            let old_l1_size = l1_locked.cluster_count();
-            l1_locked.unset_cluster();
+        drop(_header_lock);
+        if let Some(old_l1_cluster) = old_l1.get_cluster() {
+            let old_l1_size = old_l1.cluster_count();
+            old_l1.unset_cluster();
             self.clusters_to_free
                 .push(ClustersToFreeEntry::metadata(old_l1_cluster, old_l1_size));
             self.process_clusters_to_free().await;
         }
-
-        *l1_locked = new_l1;
 
         Ok(l1_locked)
     }
