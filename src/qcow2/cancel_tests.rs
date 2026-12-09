@@ -677,3 +677,86 @@ async fn enable_write_retries_cancelled_autoclear() -> io::Result<()> {
     assert_eq!(data, [0x5a; 512]);
     Ok(())
 }
+
+#[tokio::test]
+async fn interrupted_header_publication_can_be_retried() -> io::Result<()> {
+    for cancelled in [false, true] {
+        for grow_l1 in [false, true] {
+            let state = Arc::new(MemStorageState::default());
+            let qcow2 = crate::test::mem_storage::create_image(&state, 65536).await;
+            let image = FormatAccess::new(qcow2);
+            image.write(&[0x5a; 512][..], 0).await?;
+            image.flush().await?;
+            let new_size = if grow_l1 { 4 * 1024 * 1024 } else { 131072 };
+            if cancelled {
+                *state.hold_range.lock() = Some(0..512);
+                state.hold_writes.store(true, Ordering::Relaxed);
+                let mut resize = Box::pin(image.resize_grow(new_size, PreallocateMode::None));
+                assert!(crate::test::mem_storage::poll_once(resize.as_mut()).is_pending());
+                assert_eq!(state.held.lock().len(), 1);
+                drop(resize);
+                state.hold_writes.store(false, Ordering::Relaxed);
+            } else {
+                *state.fail_write_offset.lock() = Some(0);
+                assert!(image
+                    .resize_grow(new_size, PreallocateMode::None)
+                    .await
+                    .is_err());
+            }
+            // Repair the retained header before retrying growth, without reopening or poisoning.
+            image.flush().await?;
+            image.resize_grow(new_size, PreallocateMode::None).await?;
+            image.write(&[0x6b; 512][..], new_size - 512).await?;
+            image.flush().await?;
+            image.sync().await?;
+            assert!(state.held.lock().is_empty());
+            let reopened = Qcow2::<MemStorage>::builder(MemStorage::new(Arc::clone(&state), false))
+                .write(true)
+                .open(DenyImplicitOpenGate::default())
+                .await?;
+            let reopened = FormatAccess::new(reopened);
+            assert_eq!(reopened.size(), new_size);
+            let mut data = [0; 512];
+            reopened.read(&mut data[..], 0).await?;
+            assert_eq!(data, [0x5a; 512]);
+            reopened.read(&mut data[..], new_size - 512).await?;
+            assert_eq!(data, [0x6b; 512]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_refblock_write_cannot_overwrite_retry() -> io::Result<()> {
+    let state = Arc::new(MemStorageState::default());
+    let image = create_image(&state, 32768).await;
+    image.write(&[0x11; 512][..], 0).await?;
+    image.flush().await?;
+    image.sync().await?;
+    let rb_offset = state.read_u64(state.read_u64(48));
+
+    image.write(&[0x22; 512][..], 512).await?;
+    *state.hold_range.lock() = Some(rb_offset..rb_offset + 512);
+    state.hold_writes.store(true, Ordering::Relaxed);
+    let mut flush = Box::pin(image.flush());
+    assert!(crate::test::mem_storage::poll_once(flush.as_mut()).is_pending());
+    assert_eq!(state.held.lock().len(), 1);
+    drop(flush);
+    state.hold_writes.store(false, Ordering::Relaxed);
+
+    // The retry must settle the old refblock before publishing this new allocation.
+    image.write(&[0x33; 512][..], 1024).await?;
+    image.flush().await?;
+    image.sync().await?;
+    assert!(state.held.lock().is_empty());
+    drop(image);
+
+    let reopened =
+        Qcow2::<MemStorage>::open_image(MemStorage::new(Arc::clone(&state), false), true).await?;
+    let mut data = [0; 1536];
+    FormatAccess::new(reopened).read(&mut data[..], 0).await?;
+    assert_eq!(&data[..512], &[0x11; 512]);
+    assert_eq!(&data[512..1024], &[0x22; 512]);
+    assert_eq!(&data[1024..], &[0x33; 512]);
+    Ok(())
+}
