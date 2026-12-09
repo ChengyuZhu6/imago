@@ -172,6 +172,25 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         Self::do_open(metadata, writable, StorageOpenOptions::new()).await
     }
 
+    /// Enable writes after inspecting an image opened read-only.
+    ///
+    /// The metadata storage must already permit writes. Validation failures leave the image
+    /// read-only and preserve its header.
+    pub async fn enable_write(&mut self) -> io::Result<()> {
+        if !self.writable {
+            let allocator = Allocator::new(
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.header),
+                Arc::clone(&self.caches),
+                Arc::clone(&self.clusters_to_free),
+            )
+            .await?;
+            self.allocator = Some(Mutex::new(allocator));
+            self.writable = true;
+        }
+        Ok(())
+    }
+
     /// Open a qcow2 file at the given path.
     ///
     /// Open the file as a storage object via [`Storage::open()`], with write access if specified,
