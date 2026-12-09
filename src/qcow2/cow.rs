@@ -150,6 +150,10 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
                     length: _,
                 } => self.cow_compressed(l2_table, cluster, new_cluster).await?,
             }
+            // Preserve the old bytes across a crash before the replacement mapping is durable.
+            // Full-cluster overwrites skip this COW path and need no extra payload barrier.
+            self.storage().flush().await?;
+            self.storage().sync().await?;
         }
 
         let l2i = cluster.l2_index(self.header.cluster_bits());
