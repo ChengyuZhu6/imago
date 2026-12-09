@@ -321,6 +321,11 @@ pub(super) struct Header {
 
     /// Whether an external data file is required.
     external_data_file: bool,
+
+    /// Serialize changes to mutable header fields and their publication.
+    pub(super) publication_lock: Mutex<()>,
+    /// A failed or cancelled header publication needs to be repeated by flush.
+    modified: AtomicBool,
 }
 
 #[maybe_async]
@@ -534,6 +539,8 @@ impl Header {
             backing_filename,
             extensions,
             external_data_file,
+            publication_lock: Default::default(),
+            modified: false.into(),
         };
 
         if incompatible_features != 0 {
@@ -699,6 +706,8 @@ impl Header {
             backing_filename,
             extensions,
             external_data_file: has_external_data_file,
+            publication_lock: Default::default(),
+            modified: false.into(),
         }
     }
 
@@ -803,6 +812,7 @@ impl Header {
 
     /// Set the guest disk size.
     pub fn set_size(&self, new_size: u64) {
+        self.modified.store(true, Ordering::Relaxed);
         self.v2.size.store(new_size, Ordering::Relaxed)
     }
 
@@ -875,6 +885,7 @@ impl Header {
             .try_into()
             .map_err(|err| invalid_data(format!("Too many L1 entries ({entries}): {err}")))?;
 
+        self.modified.store(true, Ordering::Relaxed);
         self.v2.l1_table_offset.store(offset.0, Ordering::Relaxed);
         self.v2.l1_size.store(entries, Ordering::Relaxed);
         if let Some(new_allocation) = new_allocation {
@@ -914,6 +925,7 @@ impl Header {
             invalid_data(format!("Too many reftable clusters ({clusters}): {err}"))
         })?;
 
+        self.modified.store(true, Ordering::Relaxed);
         self.v2
             .refcount_table_clusters
             .store(clusters, Ordering::Relaxed);
@@ -992,28 +1004,43 @@ impl Header {
         Ok(result)
     }
 
-    /// Helper for functions that just need to change little bits in the v2 header part.
+    /// Write mutable fields while the caller holds publication_lock.
     async fn write_v2_header<S: Storage>(&self, image: &S) -> io::Result<()> {
+        // A previous cancelled write may still touch the same aligned header bytes.
+        image.settle_writes().await?;
+        self.modified.store(true, Ordering::Relaxed);
         let v2_header = encode_binary(&self.v2)?;
-        image.write(&v2_header, 0).await
+        image.write(&v2_header, 0).await?;
+        self.modified.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
-    /// Write the refcount table pointer (offset and size) to disk.
+    /// Write the refcount table pointer under publication_lock.
     pub async fn write_reftable_pointer<S: Storage>(&self, image: &S) -> io::Result<()> {
-        // TODO: Just write the reftable offset and size
         self.write_v2_header(image).await
     }
 
-    /// Write the L1 table pointer (offset and size) to disk.
+    /// Write the L1 table pointer under publication_lock.
     pub async fn write_l1_table_pointer<S: Storage>(&self, image: &S) -> io::Result<()> {
-        // TODO: Just write the L1 table offset and size
         self.write_v2_header(image).await
     }
 
-    /// Write the guest disk size to disk.
-    pub async fn write_size<S: Storage>(&self, image: &S) -> io::Result<()> {
-        // TODO: Just write the size
+    /// Publish a new size; a cancelled publication stays dirty for flush to retry.
+    pub async fn write_size<S: Storage>(&self, image: &S, new_size: u64) -> io::Result<()> {
+        let _lock = self.publication_lock.lock().await;
+        self.set_size(new_size);
         self.write_v2_header(image).await
+    }
+
+    /// Retry an interrupted header publication after its prerequisite metadata is durable.
+    pub async fn write_if_modified<S: Storage>(&self, image: &S) -> io::Result<()> {
+        let _lock = self.publication_lock.lock().await;
+        if self.modified.load(Ordering::Relaxed) {
+            image.flush().await?;
+            image.sync().await?;
+            self.write_v2_header(image).await?;
+        }
+        Ok(())
     }
 }
 
@@ -2959,6 +2986,7 @@ pub trait Table: Sized {
     ///
     /// Callers must ensure the table is copied, i.e. its refcount is 1.
     async fn write<S: Storage>(&self, image: &S) -> io::Result<()> {
+        image.settle_writes().await?;
         let offset = self
             .get_offset()
             .ok_or_else(|| io::Error::other("Cannot write qcow2 metadata table, no offset set"))?;
@@ -2997,6 +3025,7 @@ pub trait Table: Sized {
     ///
     /// Potentially writes more of the table, if alignment requirements ask for that.
     async fn write_entry<S: Storage>(&self, image: &S, index: usize) -> io::Result<()> {
+        image.settle_writes().await?;
         // If the storage alignment does not exceed the cluster size, we can prevent a generic
         // storage-layer RMW by making an aligned write of the fully aligned portion of the table
         // that includes the requested index.

@@ -334,6 +334,16 @@ impl<S: Storage> Allocator<S> {
             return;
         }
 
+        if !metadata_clusters.is_empty() {
+            let persist = match self.file.flush().await {
+                Ok(()) => self.file.sync().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = persist {
+                warn!("Leaking clusters; cannot persist metadata pointers: {err}");
+                return;
+            }
+        }
         for entry in metadata_clusters {
             self.free_clusters(entry.first_cluster, entry.count).await;
         }
@@ -489,6 +499,13 @@ impl<S: Storage> Allocator<S> {
     ///
     /// If there is no refblock for the given reftable index, return `Ok(None)`.
     async fn get_rb(&mut self, rt_index: usize) -> io::Result<Option<Arc<RefBlock>>> {
+        self.header.write_if_modified(self.file.as_ref()).await?;
+        if self.reftable.is_modified() {
+            // Do not allocate through an entry whose earlier publication was interrupted.
+            self.reftable.write(self.file.as_ref()).await?;
+            self.file.flush().await?;
+            self.file.sync().await?;
+        }
         let rt_entry = self.reftable.get(rt_index);
         if let Some(rb_offset) = rt_entry.refblock_offset() {
             let cb = self.header.cluster_bits();
@@ -549,12 +566,11 @@ impl<S: Storage> Allocator<S> {
             None
         };
         new_rb.write(self.file.as_ref()).await?;
+        self.caches.flush_rb().await?;
 
         self.reftable
             .enter_refblock(rt_index, &new_rb, new_rb_allocation)?;
-        self.reftable
-            .write_entry(self.file.as_ref(), rt_index)
-            .await?;
+        self.reftable.write(self.file.as_ref()).await?;
 
         let new_rb = Arc::new(new_rb);
         self.caches.rb_insert(Arc::clone(&new_rb)).await?;
@@ -677,13 +693,16 @@ impl<S: Storage> Allocator<S> {
         self.caches.flush_rb().await?;
         new_rt.write(self.file.as_ref()).await?;
 
+        self.file.flush().await?;
+        self.file.sync().await?;
+        let _header_lock = self.header.publication_lock.lock().await;
         self.header.set_reftable(&new_rt)?;
+        let mut old_reftable = mem::replace(&mut self.reftable, new_rt);
         self.header
             .write_reftable_pointer(self.file.as_ref())
             .await?;
 
         // Must set new reftable before freeing the old reftable’s clusters
-        let mut old_reftable = mem::replace(&mut self.reftable, new_rt);
         if let Some(old_rt_cluster) = old_reftable.get_cluster() {
             let old_rt_size = old_reftable.cluster_count();
             old_reftable.unset_cluster();
