@@ -327,7 +327,7 @@ async fn test_compressed_read_vs_mapping_change() {
     // holding it is for allocating the new cluster, i.e. loading a refblock)
     state.hold_reads.store(true, Ordering::Relaxed);
     let mut cow_write = Box::pin(image.write(&[0x55u8; 256][..], guest_offset));
-    assert!(cow_write.as_mut().poll(&mut cx).is_pending());
+    assert!(crate::test::mem_storage::poll_once(cow_write.as_mut()).is_pending());
     assert!(!state.held_reads.lock().is_empty());
     state.hold_reads.store(false, Ordering::Relaxed);
 
@@ -339,7 +339,7 @@ async fn test_compressed_read_vs_mapping_change() {
 
     // Let the write complete, replacing the compressed mapping
     state.release_reads.store(true, Ordering::Relaxed);
-    let Poll::Ready(result) = cow_write.as_mut().poll(&mut cx) else {
+    let Poll::Ready(result) = crate::test::mem_storage::poll_once(cow_write.as_mut()) else {
         panic!("Write did not complete");
     };
     result.unwrap();
@@ -627,14 +627,11 @@ async fn test_parallel_write_with_several_allocations() {
     image.discard_to_zero(512, 512).await.unwrap();
     image.discard_to_zero(3 * 512, 512).await.unwrap();
 
-    let waker = futures::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-
     // Write guest clusters 4 and 5 in a single request
     let mut write = Box::pin(image.write(&[0x55u8; 2 * 512][..], 4 * 512));
     let mut result = None;
     for _ in 0..64 {
-        if let Poll::Ready(r) = write.as_mut().poll(&mut cx) {
+        if let Poll::Ready(r) = crate::test::mem_storage::poll_once(write.as_mut()) {
             result = Some(r);
             break;
         }
