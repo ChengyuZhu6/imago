@@ -53,6 +53,9 @@ pub struct Qcow2<S: Storage + 'static, F: WrappedFormat<S> + 'static = FormatAcc
     /// Whether this image may be modified.
     writable: bool,
 
+    /// Pass released data clusters to host discard when explicitly enabled.
+    discard_passthrough: bool,
+
     /// Whether the user explicitly assigned a data file storage object (or `None`).
     storage_set: bool,
     /// Data file storage object; will use `metadata` if `None`.
@@ -127,6 +130,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             metadata,
 
             writable: false,
+            discard_passthrough: false,
 
             storage_set: false,
             storage: None,
@@ -252,6 +256,15 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
     pub fn set_backing(&mut self, backing: Option<F>) {
         self.backing = backing;
         self.backing_set = true;
+    }
+
+    /// Enable best-effort physical discard of released data clusters; disabled by default.
+    ///
+    /// This adds host I/O for cluster releases, including COW replacements. Errors do not
+    /// queue retries. Cancellation can leak clusters: their final references remain owned
+    /// while an outstanding discard could still complete. Shared snapshot clusters are kept.
+    pub fn set_discard_passthrough(&mut self, enabled: bool) {
+        self.discard_passthrough = enabled;
     }
 
     /// Get the data storage object.
