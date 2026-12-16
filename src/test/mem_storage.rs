@@ -394,6 +394,32 @@ impl Storage for MemStorage {
         Ok(())
     }
 
+    #[cfg(feature = "async")]
+    async fn settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        let overlaps = |start: u64, len: u64| {
+            length != 0 && len != 0 && start < offset + length && offset < start + len
+        };
+        let writes: Vec<_> = self
+            .state
+            .held
+            .lock()
+            .extract_if(.., |(start, data)| overlaps(*start, data.len() as u64))
+            .collect();
+        for (offset, data) in writes {
+            self.state.write(offset, &data);
+        }
+        let discards: Vec<_> = self
+            .state
+            .held_discards
+            .lock()
+            .extract_if(.., |(start, len)| overlaps(*start, *len))
+            .collect();
+        for (offset, length) in discards {
+            self.state.discard(offset, length);
+        }
+        Ok(())
+    }
+
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {
         Ok(())
     }
