@@ -96,6 +96,15 @@ In sync mode, `FormatAccess` implements `Drop` and flushes automatically.
   `IoVectorMut::from_volatile_slice` to convert the vm-memory crate’s `[VolatileSlice]` arrays into
   imago’s native I/O vectors.
 
+# QCOW2 runtime overlap checks
+
+Runtime checks protect the header, active L1 and L2 tables, refcount table and
+refcount blocks from overlapping payload writes, physical discard and writes of
+new L1/L2 tables. Use `Qcow2OpenBuilder::overlap_checks()` or
+`Qcow2::set_overlap_checks()` to choose which structures to check. The selected
+metadata structures are checked against live pointers. Writable-open ownership
+validation is independent of these settings.
+
 # Interrupted QCOW2 metadata writes
 
 Dropped storage writes may still finish later. Metadata retries settle outstanding

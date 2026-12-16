@@ -137,6 +137,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         } = existing.0
         {
             if existing.1 >= length {
+                self.check_payload_overlap(offset, existing.1).await?;
                 return Ok((offset, existing.1, None));
             }
         }
@@ -329,6 +330,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         };
 
         let l2_allocation = self.allocate_meta_cluster().await?;
+        self.check_metadata_overlap(&l1_locked, l2_allocation.cluster().offset(cb).0, 1 << cb)
+            .await?;
         l2_table.set_cluster(l2_allocation.cluster());
         l2_table.write(self.metadata.as_ref()).await?;
         self.caches.flush_rb().await?;
@@ -344,7 +347,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
                 l2_offset.cluster(cb),
                 ClusterCount(1),
             ));
-            self.process_clusters_to_free().await;
+            self.process_clusters_to_free_with_l1(Some(&l1_locked))
+                .await;
         }
 
         let l2_table = Arc::new(l2_table);
@@ -363,6 +367,13 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         let mut new_l1 = l1_locked.clone_and_grow(at_least_index, &self.header)?;
 
         let l1_allocation = self.allocate_meta_clusters(new_l1.cluster_count()).await?;
+        let cb = self.header.cluster_bits();
+        self.check_metadata_overlap(
+            &l1_locked,
+            l1_allocation.cluster().offset(cb).0,
+            new_l1.cluster_count().byte_size(cb),
+        )
+        .await?;
 
         new_l1.set_cluster(l1_allocation.cluster());
         new_l1.write(self.metadata.as_ref()).await?;
@@ -385,7 +396,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             old_l1.unset_cluster();
             self.clusters_to_free
                 .push(ClustersToFreeEntry::metadata(old_l1_cluster, old_l1_size));
-            self.process_clusters_to_free().await;
+            self.process_clusters_to_free_with_l1(Some(&l1_locked))
+                .await;
         }
 
         Ok(l1_locked)

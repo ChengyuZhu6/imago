@@ -10,9 +10,10 @@ use crate::misc_helpers::{invalid_data, DropGuard};
 use crate::sync_primitives::{Mutex, MutexGuard, OwnedRwLock, OwnedRwLockWriteGuard};
 use crate::{Storage, StorageExt};
 use maybe_async::maybe_async;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::mem::size_of;
 use std::num::{NonZero, TryFromIntError};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::{cmp, io};
@@ -2213,6 +2214,9 @@ pub(super) struct RefTable {
     /// Table data.
     data: Box<[RefTableEntry]>,
 
+    /// Physical refcount block clusters by table slot, for overlap checks.
+    refblocks: BTreeSet<(HostCluster, usize)>,
+
     /// log2 of the cluster size.
     cluster_bits: u32,
 
@@ -2257,6 +2261,7 @@ impl RefTable {
         Ok(Self {
             cluster: None,
             data: new_data.into_boxed_slice(),
+            refblocks: self.refblocks.clone(),
             cluster_bits: header.cluster_bits(),
             modified: true.into(),
         })
@@ -2265,6 +2270,13 @@ impl RefTable {
     /// Check whether `index` is in bounds.
     pub fn in_bounds(&self, index: usize) -> bool {
         index < self.data.len()
+    }
+
+    /// Whether a refcount block overlaps the given host cluster range.
+    pub fn overlaps_refblock(&self, target: &RangeInclusive<u64>) -> bool {
+        let first = (HostCluster(*target.start()), 0);
+        let last = (HostCluster(*target.end()), usize::MAX);
+        self.refblocks.range(first..=last).next().is_some()
     }
 
     /// Enter the given refcount block into this refcount table.
@@ -2290,6 +2302,12 @@ impl RefTable {
 
         let rt_entry = RefTableEntry(rb_offset.0);
         debug_assert!(rt_entry.reserved_bits() == 0);
+        if let Some(old) = self.data[index].refblock_offset() {
+            self.refblocks
+                .remove(&(old.cluster(self.cluster_bits), index));
+        }
+        self.refblocks
+            .insert((rb_offset.cluster(self.cluster_bits), index));
         self.data[index] = rt_entry;
         self.modified.store(true, Ordering::Relaxed);
         if let Some(new_allocation) = new_allocation {
@@ -2314,10 +2332,21 @@ impl Table for RefTable {
     const MAX_ENTRIES: usize = <L1Table as Table>::MAX_ENTRIES;
 
     fn from_data(data: Box<[RefTableEntry]>, header: &Header) -> Self {
+        let cluster_bits = header.cluster_bits();
+        let refblocks = data
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                entry
+                    .refblock_offset()
+                    .map(|offset| (offset.cluster(cluster_bits), index))
+            })
+            .collect();
         Self {
             cluster: None,
             data,
-            cluster_bits: header.cluster_bits(),
+            refblocks,
+            cluster_bits,
             modified: true.into(),
         }
     }

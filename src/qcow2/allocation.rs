@@ -146,7 +146,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
     /// Return the central allocator instance.
     ///
     /// Returns an error for read-only images.
-    async fn allocator(&self) -> io::Result<MutexGuard<'_, Allocator<S>>> {
+    pub(super) async fn allocator(&self) -> io::Result<MutexGuard<'_, Allocator<S>>> {
         Ok(self
             .allocator
             .as_ref()
@@ -270,9 +270,19 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
             return;
         }
 
+        let l1 = if self.discard_passthrough && self.overlap_checks != Qcow2OverlapChecks::NONE {
+            Some(self.l1_table.read().await)
+        } else {
+            None
+        };
+        self.process_clusters_to_free_with_l1(l1.as_deref()).await;
+    }
+
+    /// Reclaim pending clusters with the current L1 table when overlap checks need it.
+    pub(super) async fn process_clusters_to_free_with_l1(&self, l1: Option<&L1Table>) {
         if let Ok(mut allocator) = self.allocator().await {
             allocator
-                .process_clusters_to_free(self.discard_passthrough)
+                .process_clusters_to_free(self.discard_passthrough, l1, self.overlap_checks)
                 .await;
         }
     }
@@ -397,6 +407,27 @@ impl<S: Storage> Allocator<S> {
         Ok(allocator)
     }
 
+    /// Reject a target range intersecting the selected live refcount structures.
+    pub(super) fn check_refcount_overlap(
+        &self,
+        checks: Qcow2OverlapChecks,
+        target: &std::ops::RangeInclusive<u64>,
+    ) -> io::Result<()> {
+        if checks.refcount_table {
+            if let Some(start) = self.reftable.get_cluster() {
+                if start.0 <= *target.end()
+                    && start.0 + self.reftable.cluster_count().0 > *target.start()
+                {
+                    return Err(invalid_data("QCOW2 write overlaps the refcount table"));
+                }
+            }
+        }
+        if checks.refcount_blocks && self.reftable.overlaps_refblock(target) {
+            return Err(invalid_data("QCOW2 write overlaps a refcount block"));
+        }
+        Ok(())
+    }
+
     /// Validate active ownership and exclusive COPIED claims against the refblock cache.
     async fn check_refcount(
         &self,
@@ -431,7 +462,12 @@ impl<S: Storage> Allocator<S> {
     ///
     /// Best-effort operation.  On error, the given clusters may be leaked, but no errors are ever
     /// returned (because there is no good way to handle such errors anyway).
-    async fn process_clusters_to_free(&mut self, discard: bool) {
+    async fn process_clusters_to_free(
+        &mut self,
+        discard: bool,
+        l1: Option<&L1Table>,
+        checks: Qcow2OverlapChecks,
+    ) {
         let (metadata_clusters, mut data_clusters): (Vec<_>, Vec<_>) = self
             .clusters_to_free
             .take()
@@ -497,6 +533,20 @@ impl<S: Storage> Allocator<S> {
             }
         }
         for entry in data_clusters {
+            if entry.count.0 == 0 {
+                continue;
+            }
+            if let Some(l1) = l1.filter(|_| discard && checks != Qcow2OverlapChecks::NONE) {
+                let start = entry.first_cluster.0;
+                let target = start..=(start + entry.count.0 - 1);
+                if let Err(err) =
+                    overlap::check_l1_overlap(checks, l1, &target, self.header.cluster_bits())
+                        .and_then(|()| self.check_refcount_overlap(checks, &target))
+                {
+                    warn!("Leaking clusters; refusing overlapping discard: {err}");
+                    continue;
+                }
+            }
             self.free_clusters(entry.first_cluster, entry.count, discard)
                 .await;
         }

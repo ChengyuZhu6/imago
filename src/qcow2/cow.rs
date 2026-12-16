@@ -64,6 +64,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         };
 
         let existing_mapping = l2_table.get_mapping(cluster)?;
+        let cb = self.header.cluster_bits();
         if let L2Mapping::DataFile {
             host_cluster,
             copied: true,
@@ -74,6 +75,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
                     return Ok(None);
                 }
             }
+            self.check_payload_overlap(host_cluster.offset(cb).0, 1 << cb)
+                .await?;
             return Ok(Some(PreparedCluster {
                 host_cluster,
                 set_mapping: None,
@@ -111,6 +114,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             return Ok(None);
         };
 
+        self.check_payload_overlap(new_cluster.offset(cb).0, 1 << cb)
+            .await?;
         if !full_skip_cow {
             match existing_mapping {
                 L2Mapping::DataFile {
