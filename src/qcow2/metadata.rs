@@ -565,7 +565,7 @@ impl Header {
     pub async fn clear_autoclear<S: Storage>(&self, image: &S) -> io::Result<()> {
         let _lock = self.publication_lock.lock().await;
         if self.v3.autoclear_features.load(Ordering::Relaxed) != 0 {
-            image.settle_writes().await?;
+            settle_metadata_write(image, 88, 8).await?;
             image.write(&[0u8; 8][..], 88).await?;
             self.v3.autoclear_features.store(0, Ordering::Relaxed);
         }
@@ -1012,9 +1012,9 @@ impl Header {
     /// Write mutable fields while the caller holds publication_lock.
     async fn write_v2_header<S: Storage>(&self, image: &S) -> io::Result<()> {
         // A previous cancelled write may still touch the same aligned header bytes.
-        image.settle_writes().await?;
-        self.modified.store(true, Ordering::Relaxed);
         let v2_header = encode_binary(&self.v2)?;
+        settle_metadata_write(image, 0, v2_header.len()).await?;
+        self.modified.store(true, Ordering::Relaxed);
         image.write(&v2_header, 0).await?;
         self.modified.store(false, Ordering::Relaxed);
         Ok(())
@@ -2482,11 +2482,11 @@ impl RefBlock {
 
     /// Write a refcount block to disk.
     pub async fn write<S: Storage>(&self, image: &S) -> io::Result<()> {
-        image.settle_writes().await?;
         let offset = self
             .get_offset()
             .ok_or_else(|| io::Error::other("Cannot write qcow2 refcount block, no offset set"))?;
 
+        settle_metadata_write(image, offset.0, 1 << self.cluster_bits).await?;
         self.clear_modified();
         // Re-set the modified flag if we don’t get to execute the write
         let mut modified_guard = DropGuard::new(|| self.set_modified());
@@ -2992,7 +2992,6 @@ pub trait Table: Sized {
     ///
     /// Callers must ensure the table is copied, i.e. its refcount is 1.
     async fn write<S: Storage>(&self, image: &S) -> io::Result<()> {
-        image.settle_writes().await?;
         let offset = self
             .get_offset()
             .ok_or_else(|| io::Error::other("Cannot write qcow2 metadata table, no offset set"))?;
@@ -3007,6 +3006,7 @@ pub trait Table: Sized {
         )?;
 
         let byte_size = self.byte_size();
+        settle_metadata_write(image, offset.0, byte_size).await?;
         let mut buffer = IoBuffer::new(byte_size, cmp::max(image.mem_align(), size_of::<u64>()))?;
 
         self.clear_modified();
@@ -3031,7 +3031,6 @@ pub trait Table: Sized {
     ///
     /// Potentially writes more of the table, if alignment requirements ask for that.
     async fn write_entry<S: Storage>(&self, image: &S, index: usize) -> io::Result<()> {
-        image.settle_writes().await?;
         // If the storage alignment does not exceed the cluster size, we can prevent a generic
         // storage-layer RMW by making an aligned write of the fully aligned portion of the table
         // that includes the requested index.
@@ -3079,10 +3078,29 @@ pub trait Table: Sized {
                 .to_be();
         }
 
-        image
-            .write(&buffer, offset.0 + (first_index * size_of::<u64>()) as u64)
-            .await
+        let offset = offset.0 + (first_index * size_of::<u64>()) as u64;
+        settle_metadata_write(image, offset, alignment).await?;
+        image.write(&buffer, offset).await
     }
+}
+
+/// Settle the potential read-modify-write footprint before the retry reads any bytes.
+#[maybe_async]
+async fn settle_metadata_write<S: Storage>(
+    image: &S,
+    offset: u64,
+    length: usize,
+) -> io::Result<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    let (offset, length) = crate::storage::ext::write_envelope(
+        offset,
+        length as u64,
+        image.req_align(),
+        image.mem_align(),
+    )?;
+    image.settle_writes_in_range(offset, length).await
 }
 
 /// Check whether the given table offset/size is valid.

@@ -182,26 +182,10 @@ impl<S: Storage> StorageExt for S {
             self.size().unwrap()
         );
 
-        let req_align_mask = req_align - 1;
-        // Length must be aligned to both memory and request alignments
-        let len_align_mask = req_align_mask | (mem_align - 1);
-        let len_align = req_align_mask + 1;
-        debug_assert!(len_align.is_multiple_of(req_align));
-
-        let padded_offset = offset & !(req_align_mask as u64);
-        // This will over-align at the end of file (aligning to exactly the end of file would be
-        // sufficient), but it is easier this way.  Small TODO, as this will indeed increase the
-        // file length (which the over-alignment in `unaligned_readv()` does not).
-        let padded_end = unpadded_end
-            .checked_add(req_align_mask as u64)
-            .ok_or_else(|| io::Error::other("Write wrap-around"))?
-            & !(req_align_mask as u64);
-        // Now also align to memory alignment
-        let padded_len =
-            (padded_end - padded_offset + len_align_mask as u64) & !(len_align_mask as u64);
-        let padded_end = padded_offset
-            .checked_add(padded_len)
-            .ok_or_else(|| io::Error::other("Write wrap-around"))?;
+        let len_align = req_align.max(mem_align);
+        let len_align_mask = len_align - 1;
+        let (padded_offset, padded_len) = write_envelope(offset, bufv.len(), req_align, mem_align)?;
+        let padded_end = padded_offset + padded_len;
 
         let padded_len: usize = (padded_end - padded_offset)
             .try_into()
@@ -210,7 +194,7 @@ impl<S: Storage> StorageExt for S {
         trace!("Padded write: {padded_offset:#x} + {padded_len}");
 
         let mut bounce_buf = IoBuffer::new(padded_len, mem_align)?;
-        assert!(padded_len >= len_align && padded_len & len_align_mask == 0);
+        assert!(padded_len >= len_align && padded_len.is_multiple_of(len_align));
 
         // For the strong blocker, just the RMW regions (head and tail) would be enough.  However,
         // we don’t expect any concurrent writes to the non-RMW (pure write) regions (it is
@@ -315,6 +299,24 @@ impl<S: Storage> StorageExt for S {
     async fn strong_write_blocker(&self, range: Range<u64>) -> RangeBlockedGuard<'_> {
         self.get_storage_helper().strong_write_blocker(range).await
     }
+}
+
+/// Host range touched by an unaligned write, including the read-modify-write padding.
+pub(crate) fn write_envelope(
+    offset: u64,
+    length: u64,
+    req_align: usize,
+    mem_align: usize,
+) -> io::Result<(u64, u64)> {
+    let overflow = || io::Error::other("Write wrap-around");
+    let start = offset & !(req_align as u64 - 1);
+    let end = offset.checked_add(length).ok_or_else(overflow)?;
+    // Rounding the length up to the larger alignment covers both the request-aligned end
+    // and all extra bytes required by the bounce buffer.
+    let mask = req_align.max(mem_align) as u64 - 1;
+    let length = (end - start).checked_add(mask).ok_or_else(overflow)? & !mask;
+    start.checked_add(length).ok_or_else(overflow)?;
+    Ok((start, length))
 }
 
 /// Check whether the given request is aligned.

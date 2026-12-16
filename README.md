@@ -101,6 +101,9 @@ In sync mode, `FormatAccess` implements `Drop` and flushes automatically.
 Dropped storage writes may still finish later. Metadata retries settle outstanding
 writes before publishing a newer snapshot; storage backends must implement
 `settle_writes()` when their cancelled I/O can complete asynchronously.
+Backends that can track overlapping requests may implement
+`settle_writes_in_range()` to avoid waiting for unrelated writes during metadata
+retries. Reclamation uses the whole-storage wait.
 
 An interrupted header update retains the new in-memory size or table and is retried
 by `flush()`. The old table can leak rather than becoming reusable while it may
