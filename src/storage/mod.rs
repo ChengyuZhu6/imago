@@ -281,6 +281,16 @@ pub trait Storage: Debug + Display + Send + Sized + Sync {
         Ok(())
     }
 
+    /// Settle earlier modifying requests that touch the given storage byte range.
+    ///
+    /// This includes requests whose futures were dropped and writes, zeroes, or discards
+    /// expanded by the backend. Implementations unable to track overlapping requests must
+    /// settle the entire storage. As with [`Storage::settle_writes()`], this does not persist data.
+    #[allow(async_fn_in_trait)]
+    async fn settle_writes_in_range(&self, _offset: u64, _length: u64) -> io::Result<()> {
+        self.settle_writes().await
+    }
+
     /// Drop internal buffers.
     ///
     /// This drops all internal buffers, but does not flush them!  All cached data is reloaded on
@@ -461,6 +471,22 @@ pub trait DynStorage: Any + Debug + Display + Send + Sync {
     #[cfg(feature = "sync")]
     fn dyn_settle_writes(&self) -> io::Result<()>;
 
+    /// Object-safe wrapper around [`Storage::settle_writes_in_range()`].
+    #[cfg(feature = "async")]
+    fn dyn_settle_writes_in_range(
+        &self,
+        _offset: u64,
+        _length: u64,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + '_>> {
+        self.dyn_settle_writes()
+    }
+
+    /// Object-safe wrapper around [`Storage::settle_writes_in_range()`].
+    #[cfg(feature = "sync")]
+    fn dyn_settle_writes_in_range(&self, _offset: u64, _length: u64) -> io::Result<()> {
+        self.dyn_settle_writes()
+    }
+
     /// Object-safe wrapper around [`Storage::invalidate_cache()`].
     ///
     /// # Safety
@@ -580,6 +606,10 @@ impl<S: Storage> Storage for &S {
 
     async fn settle_writes(&self) -> io::Result<()> {
         (*self).settle_writes().await
+    }
+
+    async fn settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        (*self).settle_writes_in_range(offset, length).await
     }
 
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {
@@ -725,6 +755,20 @@ impl<S: Storage + 'static> DynStorage for S {
     }
 
     #[cfg(feature = "async")]
+    fn dyn_settle_writes_in_range(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + '_>> {
+        Box::pin(<S as Storage>::settle_writes_in_range(self, offset, length))
+    }
+
+    #[cfg(feature = "sync")]
+    fn dyn_settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        <S as Storage>::settle_writes_in_range(self, offset, length)
+    }
+
+    #[cfg(feature = "async")]
     unsafe fn dyn_invalidate_cache(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + '_>> {
         Box::pin(unsafe { <S as Storage>::invalidate_cache(self) })
     }
@@ -831,6 +875,12 @@ impl Storage for Box<dyn DynStorage> {
         self.as_ref().dyn_settle_writes().await
     }
 
+    async fn settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        self.as_ref()
+            .dyn_settle_writes_in_range(offset, length)
+            .await
+    }
+
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {
         unsafe { self.as_ref().dyn_invalidate_cache().await }
     }
@@ -918,6 +968,12 @@ impl Storage for Arc<dyn DynStorage> {
 
     async fn settle_writes(&self) -> io::Result<()> {
         self.as_ref().dyn_settle_writes().await
+    }
+
+    async fn settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        self.as_ref()
+            .dyn_settle_writes_in_range(offset, length)
+            .await
     }
 
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {

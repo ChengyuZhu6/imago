@@ -174,6 +174,10 @@ impl<T: Debug + Default + Display + Send + Sync, S: Storage> Storage for Annotat
         self.inner.settle_writes().await
     }
 
+    async fn settle_writes_in_range(&self, offset: u64, length: u64) -> io::Result<()> {
+        self.inner.settle_writes_in_range(offset, length).await
+    }
+
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {
         // Safety ensured by caller
         unsafe { self.inner.invalidate_cache() }.await
