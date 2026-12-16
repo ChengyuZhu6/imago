@@ -14,6 +14,7 @@ mod durability_tests;
 mod io_func;
 mod mappings;
 mod metadata;
+mod overlap;
 mod preallocation;
 #[cfg(feature = "sync-wrappers")]
 mod sync_wrappers;
@@ -36,6 +37,7 @@ use cache::MetadataCaches;
 use mappings::{FixedMapping, PreparedMappingState};
 use maybe_async::maybe_async;
 use metadata::*;
+pub use overlap::Qcow2OverlapChecks;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::Range;
 use std::path::Path;
@@ -59,6 +61,9 @@ pub struct Qcow2<S: Storage + 'static, F: WrappedFormat<S> + 'static = FormatAcc
 
     /// Pass released data clusters to host discard when explicitly enabled.
     discard_passthrough: bool,
+
+    /// Metadata structures protected by runtime overlap checks.
+    overlap_checks: Qcow2OverlapChecks,
 
     /// Whether the user explicitly assigned a data file storage object (or `None`).
     storage_set: bool,
@@ -135,6 +140,7 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
 
             writable: false,
             discard_passthrough: false,
+            overlap_checks: Qcow2OverlapChecks::default(),
 
             storage_set: false,
             storage: None,

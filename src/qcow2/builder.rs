@@ -14,6 +14,8 @@ use std::path::PathBuf;
 pub struct Qcow2OpenBuilder<S: Storage + 'static, F: WrappedFormat<S> + 'static = FormatAccess<S>> {
     /// Basic options.
     base: FormatDriverBuilderBase<S>,
+    /// Runtime protection to install on the opened image.
+    overlap_checks: Qcow2OverlapChecks,
 
     /// Backing image
     ///
@@ -57,9 +59,16 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2OpenBuilder<S, F>
     fn with_base(base: FormatDriverBuilderBase<S>) -> Self {
         Qcow2OpenBuilder {
             base,
+            overlap_checks: Qcow2OverlapChecks::default(),
             backing: None,
             data_file: None,
         }
+    }
+
+    /// Choose which metadata structures to protect from overlapping runtime writes.
+    pub fn overlap_checks(mut self, checks: Qcow2OverlapChecks) -> Self {
+        self.overlap_checks = checks;
+        self
     }
 
     /// Set a backing image.
@@ -134,11 +143,13 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> FormatDriverBuilder<S>
     }
 
     async fn open<G: ImplicitOpenGate<S>>(self, mut gate: G) -> io::Result<Self::Format> {
+        let checks = self.overlap_checks;
         let writable = self.base.get_writable();
         let storage_opts = self.base.make_storage_opts();
         let metadata = self.base.open_image(&mut gate).await?;
 
         let mut qcow2 = Qcow2::<S, F>::do_open(metadata, false, storage_opts.clone()).await?;
+        qcow2.set_overlap_checks(checks);
 
         if let Some(backing) = self.backing {
             let backing = match backing {
