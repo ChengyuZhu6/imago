@@ -128,7 +128,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
                     copied: false,
                 } => {
                     self.cow_copy_storage(
-                        self.storage(),
+                        self.storage()?,
                         host_cluster,
                         new_cluster,
                         partial_skip_cow,
@@ -157,8 +157,8 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
             }
             // Preserve the old bytes across a crash before the replacement mapping is durable.
             // Full-cluster overwrites skip this COW path and need no extra payload barrier.
-            self.storage().flush().await?;
-            self.storage().sync().await?;
+            self.storage()?.flush().await?;
+            self.storage()?.sync().await?;
         }
 
         let l2i = cluster.l2_index(self.header.cluster_bits());
@@ -217,7 +217,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         to_cluster: HostCluster,
         partial_skip_cow: Option<Range<usize>>,
     ) -> io::Result<()> {
-        let to = self.storage();
+        let to = self.storage()?;
 
         let align = cmp::max(from.req_align(), to.req_align());
         let Some(cow_range) = self.get_cow_range(partial_skip_cow, align) else {
@@ -248,7 +248,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         to_cluster: HostCluster,
         partial_skip_cow: Option<Range<usize>>,
     ) -> io::Result<()> {
-        let to = self.storage();
+        let to = self.storage()?;
         let from = from.inner();
 
         let align = cmp::max(from.req_align(), to.req_align());
@@ -276,7 +276,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         to_cluster: HostCluster,
         partial_skip_cow: Option<Range<usize>>,
     ) -> io::Result<()> {
-        let to = self.storage();
+        let to = self.storage()?;
 
         let align = to.req_align();
         let Some(cow_range) = self.get_cow_range(partial_skip_cow, align) else {
@@ -302,7 +302,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         cluster: GuestCluster,
         to_cluster: HostCluster,
     ) -> io::Result<()> {
-        let to = self.storage();
+        let to = self.storage()?;
 
         let Some(compressed_guard) = l2_table.compressed_read_guard(cluster)? else {
             // We hold the write guard, so the mapping cannot have changed since the caller looked

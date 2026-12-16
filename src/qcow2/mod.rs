@@ -280,12 +280,15 @@ impl<S: Storage + 'static, F: WrappedFormat<S> + 'static> Qcow2<S, F> {
         self.discard_passthrough = enabled;
     }
 
-    /// Get the data storage object.
-    ///
-    /// If we have an external data file, return that.  Otherwise, return the image (metadata)
-    /// file.
-    fn storage(&self) -> &S {
-        self.storage.as_ref().unwrap_or(&self.metadata)
+    /// Get the data storage, rejecting images whose required data file is still unattached.
+    fn storage(&self) -> io::Result<&S> {
+        match self.storage.as_ref() {
+            Some(storage) => Ok(storage),
+            None if self.header.external_data_file() => {
+                Err(invalid_data("QCOW2 external data file is not attached"))
+            }
+            None => Ok(&self.metadata),
+        }
     }
 
     /// Return the image’s implicit data file (as given in the image header).
@@ -557,7 +560,7 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
         self.check_disk_bounds(offset, length, "allocate")?;
 
         if length == 0 {
-            return Ok(PreparedDataMapping::existing(self.storage(), 0, 0));
+            return Ok(PreparedDataMapping::existing(self.storage()?, 0, 0));
         }
 
         self.need_writable()?;
@@ -566,9 +569,9 @@ impl<S: Storage, F: WrappedFormat<S>> FormatDriverInstance for Qcow2<S, F> {
             .await?;
 
         let pdm = if let Some(state) = state {
-            PreparedDataMapping::to_commit(self.storage(), host_offset, length, Box::new(state))
+            PreparedDataMapping::to_commit(self.storage()?, host_offset, length, Box::new(state))
         } else {
-            PreparedDataMapping::existing(self.storage(), host_offset, length)
+            PreparedDataMapping::existing(self.storage()?, host_offset, length)
         };
         Ok(pdm)
     }

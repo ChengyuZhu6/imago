@@ -49,7 +49,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
                 host_cluster,
                 copied,
             } => ShallowMapping::Raw {
-                storage: self.storage(),
+                storage: self.storage()?,
                 offset: host_cluster.relative_offset(offset, cb).0,
                 writable: copied,
             },
@@ -119,6 +119,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
         skip_cow: bool,
         skip_cow_to_eof: bool,
     ) -> io::Result<(u64, u64, Option<PreparedMappingState>)> {
+        self.storage()?;
         let l2_table = self.ensure_l2(offset).await?;
 
         // Fast path for if everything is already allocated, which should be the common case at

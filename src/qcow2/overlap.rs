@@ -52,7 +52,7 @@ impl<S: Storage, F: WrappedFormat<S>> Qcow2<S, F> {
 
     /// Check a write mapping when payload and metadata share storage.
     pub(super) async fn check_payload_overlap(&self, offset: u64, length: u64) -> io::Result<()> {
-        if self.header.external_data_file() || self.overlap_checks == Qcow2OverlapChecks::NONE {
+        if self.storage.is_some() || self.overlap_checks == Qcow2OverlapChecks::NONE {
             return Ok(());
         }
         let l1 = self.l1_table.read().await;
