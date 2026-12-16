@@ -1202,6 +1202,41 @@ mod tests {
     }
 
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn runtime_overlap_checks_protect_selected_metadata() -> io::Result<()> {
+        let state = Arc::new(MemStorageState::default());
+        let mut image = create_image(&state, 32768, 16).await;
+        let l2 = image.ensure_l2(GuestOffset(0)).await?;
+        let metadata_cluster = l2.get_cluster().unwrap();
+        // Simulate a bad mapping made after the ownership scan.
+        let replaced = l2.lock_write().await.map_cluster(0, metadata_cluster, None);
+        assert!(replaced.is_none());
+        let before = state.data.lock().clone();
+        let error = image
+            .prepare_data_mapping(0, 512, true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(*state.data.lock(), before);
+
+        image.set_overlap_checks(Qcow2OverlapChecks {
+            active_l2: false,
+            ..Qcow2OverlapChecks::default()
+        });
+        let offset = image.prepare_data_mapping(0, 512, true).await?.offset();
+        assert_eq!(
+            offset,
+            metadata_cluster.offset(image.header.cluster_bits()).0
+        );
+
+        image.set_overlap_checks(Qcow2OverlapChecks::default());
+        image.set_discard_passthrough(true);
+        FormatAccess::new(image).discard_to_zero(0, 512).await?;
+        assert!(state.discarded.lock().is_empty());
+        Ok(())
+    }
+
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn writable_open_validates_l2_before_mutation() -> io::Result<()> {
         let state = Arc::new(MemStorageState::default());
         let image = FormatAccess::new(create_image(&state, 32768, 16).await);

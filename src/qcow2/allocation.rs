@@ -1113,6 +1113,20 @@ mod tests {
             Some(HostCluster((rt_index_b * rb_entries + 3) as u64)),
             "reftable should be placed after refblock B"
         );
+
+        let checks = Qcow2OverlapChecks {
+            refcount_blocks: true,
+            ..Qcow2OverlapChecks::NONE
+        };
+        assert!(allocator
+            .check_refcount_overlap(checks, &(rb_a_cluster.0..=rb_a_cluster.0))
+            .is_err());
+        assert!(allocator
+            .check_refcount_overlap(checks, &(rb_b_cluster.0 + 1..=rb_b_cluster.0 + 2))
+            .is_err());
+        assert!(allocator
+            .check_refcount_overlap(checks, &(rb_b_cluster.0 + 1..=rb_b_cluster.0 + 1))
+            .is_ok());
     }
 
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
