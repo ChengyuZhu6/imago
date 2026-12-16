@@ -1113,6 +1113,21 @@ mod tests {
         drop(image);
         let original_metadata = std::fs::read(&path).unwrap();
         let original_data = std::fs::read(&data_path).unwrap();
+        let metadata = File::open(StorageOpenOptions::new().filename(&path).write(true)).await?;
+        let mut unattached = Qcow2::<File>::open_image(metadata, true).await?;
+        unattached.set_overlap_checks(Qcow2OverlapChecks::NONE);
+        let image = FormatAccess::new(unattached);
+        for offset in [0, 512] {
+            let error = image.write(&[0xa5; 512][..], offset).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        let mut buf = [0; 512];
+        let error = image.read(&mut buf[..], 0).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        image.flush().await?;
+        drop(image);
+        assert_eq!(std::fs::read(&path).unwrap(), original_metadata);
+        assert_eq!(std::fs::read(&data_path).unwrap(), original_data);
         for writable in [false, true] {
             for implicit in [false, true] {
                 let metadata =
